@@ -18,10 +18,65 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { createHash } from "node:crypto";
 import type { ObjectClient } from "../quarantine/index.js";
 
 /** S3 allows at most 1000 keys in one list page and one DeleteObjects call. */
 const S3_BATCH = 1000;
+
+/**
+ * S3Client for the ObjectStore. Since @aws-sdk/client-s3 3.729 the SDK adds a
+ * CRC32 checksum (and aws-chunked uploads) by default, which third-party S3
+ * stores such as Linode Object Storage reject. Checksums are therefore only
+ * calculated and validated when an operation requires them, and DeleteObjects
+ * (which requires one, so still gets x-amz-checksum-crc32) is switched to
+ * Content-MD5 as AWS documents:
+ * https://github.com/aws/aws-sdk-js-v3/blob/main/supplemental-docs/MD5_FALLBACK.md
+ * The middleware is added after flexibleChecksumsMiddleware (build step, so
+ * after serialization) and so before signing; it acts on DeleteObjectsCommand
+ * only.
+ */
+export function createObjectS3Client(config: {
+  endpoint: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}): S3Client {
+  const client = new S3Client({
+    endpoint: config.endpoint,
+    region: config.region,
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: config.accessKeyId,
+      secretAccessKey: config.secretAccessKey,
+    },
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
+  } as any);
+  client.middlewareStack.addRelativeTo(
+    (next: any, context: any) => async (args: any) => {
+      if (context.commandName !== "DeleteObjectsCommand") return next(args);
+      const headers = args.request.headers;
+      for (const name of Object.keys(headers)) {
+        const lower = name.toLowerCase();
+        if (lower.startsWith("x-amz-checksum-") || lower.startsWith("x-amz-sdk-checksum-"))
+          delete headers[name];
+      }
+      if (args.request.body)
+        headers["Content-MD5"] = createHash("md5")
+          .update(Buffer.from(args.request.body))
+          .digest("base64");
+      return next(args);
+    },
+    {
+      relation: "after",
+      toMiddleware: "flexibleChecksumsMiddleware",
+      name: "addMD5ChecksumForDeleteObjects",
+      tags: ["MD5_FALLBACK"],
+    },
+  );
+  return client;
+}
 
 /** True for the answers S3 gives for a missing object or bucket. */
 function isNotFound(error: any): boolean {
@@ -90,7 +145,9 @@ export class ObjectStore {
   }
 
   /**
-   * One page of the keys that start with `prefix`, in key order. `after` is
+   * One page of the keys that start with `prefix`, in key order. The prefix
+   * is a raw S3 prefix, not a folder: a caller scoping to one server must end
+   * it with `/` (`g/1` also matches `g/10`). `after` is
    * the `next` of the previous page (keys after it are returned); `next` is
    * set only when more keys follow. `limit` is 1 to 1000, default 1000.
    */
@@ -125,8 +182,10 @@ export class ObjectStore {
   }
 
   /**
-   * Deletes the objects in batches of 1000. Missing keys are fine. When S3
-   * reports a key it could not delete, throws with the first such key.
+   * Deletes the objects in batches of 1000. Missing keys are fine. It stops
+   * at the first failed batch: earlier batches stay deleted, and the error
+   * names the first key S3 could not delete. Callers re-list (with a prefix
+   * ending in `/`, as for `list`) and retry.
    */
   async deleteMany(keys: string[]): Promise<void> {
     for (let i = 0; i < keys.length; i += S3_BATCH) {
@@ -147,13 +206,22 @@ export class ObjectStore {
     }
   }
 
-  /** Creates the bucket when it does not exist. Other errors are thrown. */
+  /**
+   * Creates the bucket when it does not exist. Two pods starting together can
+   * both see 404; the loser gets BucketAlreadyOwnedByYou (409), which means
+   * the bucket exists and is ours, so it is success. BucketAlreadyExists (owned
+   * by someone else) and other errors are thrown.
+   */
   async ensureBucket(): Promise<void> {
     try {
       await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
     } catch (error: any) {
       if (!isNotFound(error)) throw error;
-      await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+      try {
+        await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+      } catch (createError: any) {
+        if (createError?.name !== "BucketAlreadyOwnedByYou") throw createError;
+      }
     }
   }
 }
@@ -168,11 +236,11 @@ export function objectStoreFromEnv(
   const secretAccessKey = env[`${prefix}_S3_SECRET_ACCESS_KEY`];
   if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) return undefined;
   return new ObjectStore(
-    new S3Client({
+    createObjectS3Client({
       endpoint,
       region: env[`${prefix}_S3_REGION`] || "garage",
-      forcePathStyle: true,
-      credentials: { accessKeyId, secretAccessKey },
+      accessKeyId,
+      secretAccessKey,
     }),
     bucket,
   );

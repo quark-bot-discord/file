@@ -280,7 +280,83 @@ test("ensureBucket: any other error is thrown and nothing is created", async () 
 });
 
 test("ensureBucket: a failing CreateBucket is thrown", async () => {
-  const error = s3Error("BucketAlreadyOwnedByYou", 409);
+  const error = s3Error("InternalError", 500);
   const client = fakeS3({ buckets: [], fail: { CreateBucketCommand: error } });
   await assert.rejects(new ObjectStore(client, "b").ensureBucket(), (thrown) => thrown === error);
+});
+
+test("ensureBucket: BucketAlreadyOwnedByYou (lost a race with another pod) is success", async () => {
+  const client = fakeS3({ buckets: [], fail: { CreateBucketCommand: s3Error("BucketAlreadyOwnedByYou", 409) } });
+  await new ObjectStore(client, "b").ensureBucket();
+  assert.deepEqual(client.sent.map((c) => c.name), ["HeadBucketCommand", "CreateBucketCommand"]);
+});
+
+test("ensureBucket: BucketAlreadyExists (owned by someone else) is thrown", async () => {
+  const error = s3Error("BucketAlreadyExists", 409);
+  const client = fakeS3({ buckets: [], fail: { CreateBucketCommand: error } });
+  await assert.rejects(new ObjectStore(client, "b").ensureBucket(), (thrown) => thrown === error);
+});
+
+// ------------------------------------------- real SDK against a local server
+
+const { createHash } = await import("node:crypto");
+const http = await import("node:http");
+const { createObjectS3Client } = await import("../dist/src/objects/index.js");
+
+/** Local HTTP server that records raw requests and answers like S3 would. */
+async function recordingServer() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      res.setHeader("content-type", "application/xml");
+      if (req.method === "POST") res.end('<?xml version="1.0"?><DeleteResult><Deleted><Key>x</Key></Deleted></DeleteResult>');
+      else res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const client = createObjectS3Client({ endpoint, region: "us-east-1", accessKeyId: "k", secretAccessKey: "s" });
+  return { requests, client, close: () => { client.destroy(); server.closeAllConnections?.(); return new Promise((r) => server.close(r)); } };
+}
+
+const checksumHeaders = (headers) =>
+  Object.keys(headers).filter((h) => h.startsWith("x-amz-checksum-") || h === "x-amz-sdk-checksum-algorithm");
+
+test("real SDK: deleteMany sends Content-MD5 of the body, no checksum headers, valid XML keys", async () => {
+  const s = await recordingServer();
+  try {
+    await new ObjectStore(s.client, "b").deleteMany(["g/1/a", "g/1/b&c"]);
+    assert.equal(s.requests.length, 1);
+    const r = s.requests[0];
+    assert.equal(r.method, "POST");
+    assert.match(r.url, /\?delete/);
+    assert.equal(r.headers["content-md5"], createHash("md5").update(r.body).digest("base64"));
+    assert.deepEqual(checksumHeaders(r.headers), []);
+    assert.equal(r.headers["content-encoding"]?.includes("aws-chunked") ?? false, false);
+    const xml = r.body.toString("utf8");
+    assert.match(xml, /^<\?xml[^>]*\?>\s*<Delete[ >]/);
+    assert.deepEqual([...xml.matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]), ["g/1/a", "g/1/b&amp;c"]);
+    assert.match(xml, /<Quiet>true<\/Quiet>/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("real SDK: put sends no checksum header and the body is not aws-chunked", async () => {
+  const s = await recordingServer();
+  try {
+    await new ObjectStore(s.client, "b").put("g/1/a", Buffer.from("hello world"), "text/plain");
+    const r = s.requests[0];
+    assert.equal(r.method, "PUT");
+    assert.deepEqual(checksumHeaders(r.headers), []);
+    assert.equal(r.headers["content-encoding"]?.includes("aws-chunked") ?? false, false);
+    assert.equal(r.headers["x-amz-content-sha256"]?.startsWith("STREAMING"), false);
+    assert.equal(r.headers["x-amz-decoded-content-length"], undefined);
+    assert.equal(r.body.toString(), "hello world");
+  } finally {
+    await s.close();
+  }
 });
