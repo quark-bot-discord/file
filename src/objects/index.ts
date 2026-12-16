@@ -32,9 +32,26 @@ const S3_BATCH = 1000;
  * (which requires one, so still gets x-amz-checksum-crc32) is switched to
  * Content-MD5 as AWS documents:
  * https://github.com/aws/aws-sdk-js-v3/blob/main/supplemental-docs/MD5_FALLBACK.md
- * The middleware is added after flexibleChecksumsMiddleware (build step, so
- * after serialization) and so before signing; it acts on DeleteObjectsCommand
- * only.
+ * The middleware is added to every command's stack with low priority in the
+ * build step; it acts on DeleteObjectsCommand only. It must not be placed
+ * relative to flexibleChecksumsMiddleware: that middleware is only in the stack
+ * of commands that use checksums, and addRelativeTo throws "... is not found"
+ * when building the stack of the others (HeadObject, ListObjectsV2, ...).
+ *
+ * Order, checked in node_modules of @aws-sdk/client-s3 3.1191.0:
+ * - @smithy/core/dist-cjs/submodules/client/index.js:283-294 stepWeights
+ *   (build 3, finalizeRequest 2) and priorityWeights (normal 2, low 1); :29-30
+ *   sorts higher step first, then higher priority first; :269-275 resolve()
+ *   wraps the list in reverse, so the first entry runs first.
+ *   So build runs before finalizeRequest (signing), and within build a `low`
+ *   entry runs after every `normal` one.
+ * - @aws-sdk/checksums/dist-cjs/submodules/flexible-checksums/index.js:148-153
+ *   flexibleChecksumsMiddleware is step "build", default (normal) priority;
+ *   :413 it is added to the stack; :154-240 it sets the x-amz-checksum-* and
+ *   x-amz-sdk-checksum-algorithm headers and calls next() with those headers,
+ *   so this middleware sees them and removes them.
+ * - @smithy/core/dist-cjs/index.js:126-137 httpSigningMiddleware is step
+ *   "finalizeRequest", so signing sees the headers set here.
  */
 export function createObjectS3Client(config: {
   endpoint: string;
@@ -53,7 +70,7 @@ export function createObjectS3Client(config: {
     requestChecksumCalculation: "WHEN_REQUIRED",
     responseChecksumValidation: "WHEN_REQUIRED",
   } as any);
-  client.middlewareStack.addRelativeTo(
+  client.middlewareStack.add(
     (next: any, context: any) => async (args: any) => {
       if (context.commandName !== "DeleteObjectsCommand") return next(args);
       const headers = args.request.headers;
@@ -69,8 +86,8 @@ export function createObjectS3Client(config: {
       return next(args);
     },
     {
-      relation: "after",
-      toMiddleware: "flexibleChecksumsMiddleware",
+      step: "build",
+      priority: "low",
       name: "addMD5ChecksumForDeleteObjects",
       tags: ["MD5_FALLBACK"],
     },
