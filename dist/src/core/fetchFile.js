@@ -2,6 +2,13 @@ import { createDecipheriv } from "crypto";
 import { createZstdDecompress, createBrotliDecompress } from "zlib";
 import { Transform, PassThrough } from "stream";
 /**
+ * Many zstd files end with an empty frame of this many bytes. Node cannot read
+ * it when a chunk ends inside it ("Unknown frame descriptor"), and the cipher
+ * gives its last block as a chunk of its own, so half of those files failed. The
+ * end of a zstd file is therefore written in one piece.
+ */
+const EMPTY_LAST_FRAME_BYTES = 9;
+/**
  * Fetches a file from a stream, decrypts it, and decompresses it
  * Reads the first byte to determine compression type:
  * 0x01 = Brotli, 0x00 = None, unknown/legacy = Zstd fallback
@@ -12,6 +19,8 @@ import { Transform, PassThrough } from "stream";
  */
 export function fetchFile(stream, key, iv) {
     const decrypted = stream.pipe(createDecipheriv("aes-256-cbc", key, iv));
+    // The last bytes so far of a zstd file. Null for the other formats.
+    let held = null;
     // Transform stream to read indicator byte and decompress with appropriate algorithm
     const decompressWithFallback = new Transform({
         transform(chunk, encoding, callback) {
@@ -41,6 +50,7 @@ export function fetchFile(stream, key, iv) {
                     // Fallback to Zstd for unknown indicators
                     // @ts-ignore
                     this.decompressor = createZstdDecompress();
+                    held = Buffer.alloc(0);
                     dataToWrite = chunk; // Use data with the indicator for Zstd
                 }
                 // @ts-ignore
@@ -51,13 +61,15 @@ export function fetchFile(stream, key, iv) {
                 this.decompressor.on("error", (error) => {
                     this.destroy(error);
                 });
-                // Write the data
-                if (dataToWrite.length > 0) {
-                    // @ts-ignore
-                    this.decompressor.write(dataToWrite);
-                }
+                chunk = dataToWrite;
             }
-            else {
+            if (held) {
+                const data = Buffer.concat([held, chunk]);
+                const end = Math.max(0, data.length - EMPTY_LAST_FRAME_BYTES);
+                held = data.subarray(end);
+                chunk = data.subarray(0, end);
+            }
+            if (chunk.length > 0) {
                 // @ts-ignore
                 this.decompressor.write(chunk);
             }
@@ -66,6 +78,10 @@ export function fetchFile(stream, key, iv) {
         flush(callback) {
             // @ts-ignore
             if (this.decompressor) {
+                if (held?.length) {
+                    // @ts-ignore
+                    this.decompressor.write(held);
+                }
                 // @ts-ignore
                 this.decompressor.end(callback);
             }
