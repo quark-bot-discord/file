@@ -265,6 +265,8 @@ export function ncaPayload(item, fields, config) {
                 where.discord_channel_id && `Discord channel ID: ${where.discord_channel_id}`,
                 where.discord_message_id && `Discord message ID: ${where.discord_message_id}`,
                 where.discord_attachment_id && `Discord attachment ID: ${where.discord_attachment_id}`,
+                where.asset?.belongs_to && `Belongs to: ${where.asset.belongs_to}`,
+                where.asset?.image_hash && `Discord image hash: ${where.asset.image_hash}`,
                 `Detected by Quark: ${item.detected_at}`,
                 "All dates and times in this report are UTC.",
                 ...fields.not_available.map((n) => `Not available: ${n}`),

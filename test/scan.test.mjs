@@ -812,6 +812,24 @@ test("a match at download or re-upload puts the file and the poster's data in qu
   assert.equal(quarantine2.kept[0].detection.stage, "reupload");
 });
 
+test("a member's avatar that matches is kept under the member's id; a server icon has no user", async () => {
+  const file = await png(640, 480, 23);
+  known.set((await pdqHash(file)).hash.toString("base64"), "csam");
+  for (const [key, user] of [["mavatar", "2"], ["gicon", undefined]]) {
+    const quarantine = fakeQuarantine();
+    const { fs } = storage(new Map(), { quarantine });
+    const { download } = attachment(file);
+    download[5] = 99999;
+    await assert.rejects(fs.downloadFile(...download, key, true), FileWithheld);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const [{ detection, subject, declaredBytes }] = quarantine.kept;
+    assert.equal(detection.source, "assets");
+    assert.equal(detection.user_id, user);
+    assert.equal(subject.user_id, user);
+    assert.equal(declaredBytes, undefined);
+  }
+});
+
 test("Arachnid Shield: the address in its own client, and a failed connection says why", async () => {
   const matcher = new ArachnidShieldMatcher({ username: "u", password: "p" });
   assert.equal(matcher["url"], "https://shield.projectarachnid.com/v1/pdq");

@@ -367,6 +367,35 @@ test("the report links the message and the profile, and the upload page for a da
   assert.equal(bare["3_user"].profile_url, null);
 });
 
+test("a stored picture is reported as what it is, not as an attachment in a channel", async () => {
+  const { quarantine } = storeAt({ t: Date.parse("2026-12-22T10:00:00Z") });
+  const picture = (object, owner) =>
+    quarantine.put({
+      detection: detection({ category: "csam", stage: "reupload", source: "assets", user_id: undefined, guild_id: "706552170241064981", channel_id: owner, attachment_id: "a_hash", object }),
+      content: GIF,
+      subject: { guild_id: "706552170241064981", channel_id: owner, attachment_id: "a_hash" },
+    });
+
+  const avatar = await picture("2_mavatar_1_00ff.enc", "254307281023172608");
+  const fields = await quarantine.reportFields(avatar, "admin:1");
+  assert.equal(fields["3_user"].discord_user_id, "254307281023172608");
+  const where = fields["6_when_and_where"];
+  assert.equal(where.where, "A member's server avatar in a Discord server, stored by Quark for its logs");
+  assert.deepEqual([where.discord_channel_id, where.discord_attachment_id, where.url], [null, null, null]);
+  assert.deepEqual(where.asset, { belongs_to: "Discord user ID 254307281023172608", image_hash: "a_hash" });
+
+  const { calls, fetchImpl } = typedFetch(okN);
+  await quarantine.submitToNca(avatar, "admin:1", { ...NCA, fetchImpl });
+  const lines = calls[0].submission.reportedInformation.additionalInformation.map((l) => l.value).join("\n");
+  assert.match(lines, /Where: A member's server avatar/);
+  assert.match(lines, /Belongs to: Discord user ID 254307281023172608/);
+  assert.doesNotMatch(lines, /channel ID|Attachment/i);
+
+  const icon = await quarantine.reportFields(await picture("2_gicon_0_00ff.enc", "706552170241064981"), "admin:1");
+  assert.equal(icon["3_user"].discord_user_id, null);
+  assert.equal(icon["6_when_and_where"].asset.belongs_to, "Discord server ID 706552170241064981");
+});
+
 test("a report says it relates to an earlier one about the same user or the same image", async () => {
   const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
   const { quarantine } = storeAt(clock);
