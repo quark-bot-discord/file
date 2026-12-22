@@ -50,6 +50,9 @@ function peek(stream, bytes) {
 /** The whole stream in memory. Gives up past `limit` bytes or `timeoutMs`. */
 function readAll(stream, limit, timeoutMs) {
     return new Promise((resolve, reject) => {
+        // Failed while waiting for a turn: its `error` event has already gone.
+        if (stream.errored)
+            return reject(stream.errored);
         const chunks = [];
         let length = 0;
         const cleanup = () => {
@@ -79,7 +82,9 @@ function readAll(stream, limit, timeoutMs) {
             cleanup();
             reject(error);
         };
-        const timer = setTimeout(() => abandon(new Error("Timed out reading the file to check it")), timeoutMs);
+        const timer = setTimeout(() => abandon(Object.assign(new Error("Timed out reading the file to check it"), {
+            retryable: true,
+        })), timeoutMs);
         stream.on("data", onData);
         stream.once("end", onEnd);
         stream.once("error", onError);

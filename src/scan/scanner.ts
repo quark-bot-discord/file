@@ -173,6 +173,8 @@ function readAll(
   timeoutMs: number,
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    // Failed while waiting for a turn: its `error` event has already gone.
+    if (stream.errored) return reject(stream.errored);
     const chunks: Buffer[] = [];
     let length = 0;
     const cleanup = () => {
@@ -202,7 +204,12 @@ function readAll(
       reject(error);
     };
     const timer = setTimeout(
-      () => abandon(new Error("Timed out reading the file to check it")),
+      () =>
+        abandon(
+          Object.assign(new Error("Timed out reading the file to check it"), {
+            retryable: true,
+          }),
+        ),
       timeoutMs,
     );
     stream.on("data", onData);
