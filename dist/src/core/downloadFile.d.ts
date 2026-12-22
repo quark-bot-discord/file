@@ -7,6 +7,7 @@
  * @param {String} ip IP address to bind to (optional)
  * @param {Function} inspect Given the downloaded body before anything is done
  * with it; returns the stream to store, or throws FileWithheld (optional)
- * @returns {Promise<ReadableStream>}
+ * @returns {Promise<ReadableStream>} errors if the download, the compression
+ * or the encryption fails, the body is cut short or no data comes for 30 s
  */
 export declare function downloadFile(url: string, key: string, iv: string, ip?: string, inspect?: (body: NodeJS.ReadableStream) => Promise<NodeJS.ReadableStream>): Promise<NodeJS.ReadableStream>;

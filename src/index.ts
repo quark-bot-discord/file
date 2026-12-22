@@ -1,7 +1,7 @@
 import hashjs from "hash.js";
 const { sha512 } = hashjs;
 import { createHmac } from "crypto";
-import { PassThrough } from "stream";
+import { PassThrough, pipeline, Readable } from "stream";
 import { Upload } from "@aws-sdk/lib-storage";
 import {
   PutBucketLifecycleConfigurationCommand,
@@ -49,7 +49,38 @@ function primeStream(stream: NodeJS.ReadableStream): Promise<void> {
 }
 
 const sleep = (period: number) =>
-  new Promise((resolve, reject) => setTimeout(resolve, period));
+  new Promise<void>((resolve) => setTimeout(resolve, period));
+
+/** Waits before the second and third try of a copy. */
+const COPY_RETRY_WAITS = [1000, 3000];
+const MAX_RETRY_AFTER_MS = 10_000;
+
+/** Waits between reads of a file that may still be on its way; 10 s in all. */
+const ARRIVAL_WAITS = [500, 1000, 2000, 3000, 3500];
+const ARRIVAL_AGE_MS = 2 * 60 * 1000;
+const DISCORD_EPOCH = 1420070400000n;
+
+function isRecentSnowflake(id: string) {
+  if (!/^\d{17,20}$/.test(String(id))) return false;
+  const created = Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+  return Date.now() - created < ARRIVAL_AGE_MS;
+}
+
+/** A Discord CDN link says in `ex` (hex seconds) when it stops working. */
+function isExpiredLink(url: string) {
+  const expires = /[?&]ex=([0-9a-f]+)(&|$)/i.exec(url)?.[1];
+  return expires ? parseInt(expires, 16) * 1000 < Date.now() : false;
+}
+
+/** An error from the store: worth another try unless the request was refused. */
+function fromStore(error: any) {
+  const status = error?.$metadata?.httpStatusCode;
+  return Object.assign(error, {
+    retryable:
+      error.retryable === true ||
+      !(status >= 400 && status < 500 && status !== 429),
+  });
+}
 
 export {
   checkMaxAttachmentSize,
@@ -119,6 +150,8 @@ export default class FileStorage {
   s3FileBucket: string;
   s3Files: S3Client;
   uploadConnections: NodeHttpHandler;
+  /** Every wait between tries goes through this. */
+  wait: (ms: number) => Promise<void> = sleep;
 
   constructor({
     s3Url,
@@ -195,7 +228,7 @@ export default class FileStorage {
       httpsAgent: { keepAlive: true, maxSockets: 512 },
     });
 
-    this.s3Files.send(
+    const lifecycle = this.s3Files.send(
       new PutBucketLifecycleConfigurationCommand({
         Bucket: `${this.s3Url}${this.s3FileBucket}`,
         LifecycleConfiguration: {
@@ -234,6 +267,10 @@ export default class FileStorage {
         },
       }),
     );
+    // Unhandled, a failure here ends the process and every copy in progress.
+    lifecycle?.catch((error: Error) =>
+      console.error(`[FILE] could not set the expiry rules: ${error.message}`),
+    );
   }
 
   uploadStream({
@@ -246,26 +283,24 @@ export default class FileStorage {
     Metadata?: Record<string, string>;
   }) {
     const pass = new PassThrough();
-    return {
-      writeStream: pass,
-      promise: new Upload({
-        // A client for each file, because a client allows a limited number of
-        // retries: with a shared one, a short outage used them up and the files
-        // after it were lost at their first error.
-        client: new S3Client({
-          endpoint: this.s3Url,
-          region: this.s3Region,
-          credentials: this.s3Files.config.credentials,
-          requestHandler: this.uploadConnections,
-        }),
-        params: {
-          Bucket,
-          Key,
-          Body: pass,
-          Metadata,
-        },
-      }).done(),
-    };
+    const upload = new Upload({
+      // A client for each file, because a client allows a limited number of
+      // retries: with a shared one, a short outage used them up and the files
+      // after it were lost at their first error.
+      client: new S3Client({
+        endpoint: this.s3Url,
+        region: this.s3Region,
+        credentials: this.s3Files.config.credentials,
+        requestHandler: this.uploadConnections,
+      }),
+      params: {
+        Bucket,
+        Key,
+        Body: pass,
+        Metadata,
+      },
+    });
+    return { writeStream: pass, upload, promise: upload.done() };
   }
 
   checkMaxAttachmentSize(premium_tier: number) {
@@ -395,114 +430,179 @@ export default class FileStorage {
     );
 
     const scanner = this.scanner;
-    // Set by the callback below; a property so the compiler does not assume
-    // it is still undefined afterwards.
-    const scan: { verdict?: Verdict; file?: Buffer } = {};
 
-    let stream;
-    try {
-      stream = await _downloadFile(
-        url,
-        encryptionKey,
-        encryptionIv,
-        this.downloadIp,
-        scanner &&
-          (async (body) => {
-            const scanned = await scanner.scanStream(body, file_size, "store");
-            scan.verdict = scanned.verdict;
-            if (scanned.verdict.status === "match") scan.file = scanned.file;
-            if (scanned.verdict.status === "match") {
-              scanned.stream.destroy();
-              throw new FileWithheld(scanned.verdict.category, "store");
-            }
-            // An image that could not be checked this time must not replace
-            // the marker left when an earlier download of it matched (a
-            // message edit downloads every attachment again).
-            if (scanned.verdict.status === "error" && key == null) {
-              let marked;
-              try {
-                marked = await this.withheldMarker(fileName);
-              } catch (error) {
+    for (let attempt = 1; ; attempt++) {
+      // Set by the callback below; a property so the compiler does not assume
+      // it is still undefined afterwards. New each try: it describes the bytes
+      // of this download only.
+      const scan: { verdict?: Verdict; file?: Buffer } = {};
+
+      try {
+        let stream: NodeJS.ReadableStream | null = await _downloadFile(
+          url,
+          encryptionKey,
+          encryptionIv,
+          this.downloadIp,
+          scanner &&
+            (async (body) => {
+              const scanned = await scanner.scanStream(
+                body,
+                file_size,
+                "store",
+              );
+              scan.verdict = scanned.verdict;
+              if (scanned.verdict.status === "match") scan.file = scanned.file;
+              if (scanned.verdict.status === "match") {
                 scanned.stream.destroy();
-                throw error;
+                throw new FileWithheld(scanned.verdict.category, "store");
               }
-              if (marked) {
-                scanned.stream.destroy();
-                throw new FileWithheld(marked, "store");
+              // An image that could not be checked this time must not replace
+              // the marker left when an earlier download of it matched (a
+              // message edit downloads every attachment again).
+              if (scanned.verdict.status === "error" && key == null) {
+                let marked;
+                try {
+                  marked =
+                    (await this.withheldMarker(fileName)) ??
+                    (await this.withheldMarker(
+                      this.getFileName(
+                        attachment_id,
+                        channel_id,
+                        guild_id,
+                        !quark_premium,
+                        key,
+                        extendedExpiration,
+                      ),
+                    ));
+                } catch (error) {
+                  scanned.stream.destroy();
+                  throw fromStore(error);
+                }
+                if (marked) {
+                  scanned.stream.destroy();
+                  throw new FileWithheld(marked, "store");
+                }
               }
-            }
-            return scanned.stream;
-          }),
-      );
-    } catch (error) {
-      const verdict = scan.verdict;
-      if (
-        scanner &&
-        error instanceof FileWithheld &&
-        verdict?.status === "match"
-      ) {
-        // Nothing is stored. For a message attachment, leave a marker so the
-        // delete log can say why. Assets are read by other code that does not
-        // know about markers, so they simply stay absent.
-        if (key == null) {
-          await this.s3Files
-            .send(
-              new PutObjectCommand({
-                Bucket: `${this.s3Url}${this.s3FileBucket}`,
-                Key: fileName,
-                Body: "",
-                Metadata: { [WITHHELD_METADATA]: verdict.category },
-              }),
-            )
-            .catch((markerError: Error) =>
-              console.error(
-                `[FILE SCAN] could not write marker ${fileName}: ${markerError.message}`,
-              ),
-            );
+              return scanned.stream;
+            }),
+        );
+        const metadata: Record<string, string> = {};
+        if (keyVersion === 2) metadata[KEY_VERSION_METADATA] = "2";
+        // The key derivation needs the original size; kept so an admin can
+        // read the copy back for the quarantine (`file/attachments`).
+        metadata.sz = String(file_size);
+        if (scan.verdict?.status === "clear") metadata[SCAN_METADATA] = "clear";
+
+        const upload = this.uploadFrom(stream, {
+          Bucket: this.s3FileBucket,
+          Key: fileName,
+          Metadata: Object.keys(metadata).length !== 0 ? metadata : undefined,
+        });
+        // A checked image is whole in memory: not kept for the next try's wait.
+        stream = null;
+        return await upload;
+      } catch (error) {
+        const verdict = scan.verdict;
+        if (
+          scanner &&
+          error instanceof FileWithheld &&
+          verdict?.status === "match"
+        ) {
+          // Nothing is stored. For a message attachment, leave a marker so the
+          // delete log can say why. Assets are read by other code that does not
+          // know about markers, so they simply stay absent.
+          if (key == null) {
+            await this.s3Files
+              .send(
+                new PutObjectCommand({
+                  Bucket: `${this.s3Url}${this.s3FileBucket}`,
+                  Key: fileName,
+                  Body: "",
+                  Metadata: { [WITHHELD_METADATA]: verdict.category },
+                }),
+              )
+              .catch((markerError: Error) =>
+                console.error(
+                  `[FILE SCAN] could not write marker ${fileName}: ${markerError.message}`,
+                ),
+              );
+          }
+          void scanner.report(
+            {
+              time: new Date().toISOString(),
+              stage: "store",
+              source: key == null ? "bot" : "assets",
+              provider: verdict.provider,
+              category: verdict.category,
+              match_type: verdict.matchType,
+              pdq: verdict.hash,
+              frame: verdict.frame,
+              reference: verdict.reference,
+              match_details: verdict.details,
+              guild_id: String(guild_id),
+              channel_id: String(channel_id),
+              attachment_id: String(attachment_id),
+              user_id: context?.user_id ?? assetUser(key, channel_id),
+              object: fileName,
+              context,
+              hashes: verdict.hashes,
+              frames: verdict.frames,
+            },
+            {
+              ...evidence,
+              content: scan.file,
+              declaredBytes: declaredBytes(key, file_size),
+            },
+          );
         }
-        void scanner.report(
-          {
-            time: new Date().toISOString(),
-            stage: "store",
-            source: key == null ? "bot" : "assets",
-            provider: verdict.provider,
-            category: verdict.category,
-            match_type: verdict.matchType,
-            pdq: verdict.hash,
-            frame: verdict.frame,
-            reference: verdict.reference,
-            match_details: verdict.details,
-            guild_id: String(guild_id),
-            channel_id: String(channel_id),
-            attachment_id: String(attachment_id),
-            user_id: context?.user_id ?? assetUser(key, channel_id),
-            object: fileName,
-            context,
-            hashes: verdict.hashes,
-            frames: verdict.frames,
-          },
-          { ...evidence, content: scan.file, declaredBytes: declaredBytes(key, file_size) },
+
+        const failure = error as { retryable?: boolean; retryAfterMs?: number };
+        if (
+          attempt > COPY_RETRY_WAITS.length ||
+          failure.retryable !== true ||
+          isExpiredLink(url)
+        )
+          throw error;
+        await this.wait(
+          Math.max(
+            COPY_RETRY_WAITS[attempt - 1],
+            Math.min(failure.retryAfterMs ?? 0, MAX_RETRY_AFTER_MS),
+          ),
         );
       }
-      throw error;
     }
+  }
 
-    const metadata: Record<string, string> = {};
-    if (keyVersion === 2) metadata[KEY_VERSION_METADATA] = "2";
-    // The key derivation needs the original size; kept so an admin can
-    // read the copy back for the quarantine (`file/attachments`).
-    metadata.sz = String(file_size);
-    if (scan.verdict?.status === "clear") metadata[SCAN_METADATA] = "clear";
-
-    const { writeStream, promise } = this.uploadStream({
-      Bucket: this.s3FileBucket,
-      Key: fileName,
-      Metadata: Object.keys(metadata).length !== 0 ? metadata : undefined,
-    });
-
-    stream.pipe(writeStream);
-
-    return promise;
+  /**
+   * Upload what `stream` gives. A failure on either side stops the other and
+   * removes the parts already uploaded.
+   */
+  private async uploadFrom(
+    stream: NodeJS.ReadableStream,
+    params: {
+      Bucket: string;
+      Key: string;
+      Metadata?: Record<string, string>;
+    },
+  ) {
+    const { writeStream, upload, promise } = this.uploadStream(params);
+    // The upload reports the download's error too: it reads the same stream.
+    pipeline(stream as Readable, writeStream, () => {});
+    try {
+      return await promise;
+    } catch (error) {
+      (stream as Readable).destroy();
+      // lib-storage does this for a failed part but not for a failed
+      // completion.
+      await (upload as unknown as { markUploadAsAborted?(): Promise<void> })
+        .markUploadAsAborted?.()
+        .catch((abortError: Error) =>
+          console.error(
+            `[FILE] could not abort the upload of ${params.Key}: ${abortError.message}`,
+          ),
+        );
+      throw fromStore(error);
+    }
   }
 
   async fetchFile(
@@ -518,18 +618,24 @@ export default class FileStorage {
     /** As for downloadFile. */
     evidence?: Omit<DetectionEvidence, "content">,
   ) {
-    const fileName = this.getFileName(
-      attachment_id,
-      channel_id,
-      guild_id,
-      quark_premium,
-      key,
-      extendedExpiration,
+    // The name says which plan the server had when the file was saved. An
+    // asset is read under the name in its row and no other.
+    const plans =
+      key == null ? [quark_premium, !quark_premium] : [quark_premium];
+    const names = plans.map((premium) =>
+      this.getFileName(
+        attachment_id,
+        channel_id,
+        guild_id,
+        premium,
+        key,
+        extendedExpiration,
+      ),
     );
 
-    const raw = await this.fetchFileRaw(
-      `${this.s3Url}${this.s3FileBucket}`,
-      fileName,
+    const { raw, fileName } = await this.fetchStored(
+      names,
+      key == null && isRecentSnowflake(attachment_id),
     );
 
     // A marker, not a file: it matched when it was downloaded and was never
@@ -631,7 +737,11 @@ export default class FileStorage {
           hashes: verdict.hashes,
           frames: verdict.frames,
         },
-        { ...evidence, content: scanned.file, declaredBytes: declaredBytes(key, file_size) },
+        {
+          ...evidence,
+          content: scanned.file,
+          declaredBytes: declaredBytes(key, file_size),
+        },
       );
       throw new FileWithheld(verdict.category, "reupload");
     }
@@ -675,30 +785,39 @@ export default class FileStorage {
     }
   }
 
-  async fetchFileRaw(bucket: string, key: string) {
-    let raw;
-
-    try {
-      raw = await this.s3Files.send(
-        new GetObjectCommand({
-          Bucket: bucket,
-          Key: key,
-        }),
-      );
-    } catch (error: unknown) {
-      // @ts-ignore this works
-      if (error.statusCode == 404) {
-        await sleep(10000);
-        raw = await this.s3Files.send(
-          new GetObjectCommand({
-            Bucket: bucket,
-            Key: key,
-          }),
-        );
-      } else throw error;
+  /**
+   * The first of `names` that exists. A message deleted just after it was
+   * posted may be asked for while its file is still being copied or checked,
+   * so with `mayArrive` they are asked for again for 10 s.
+   */
+  private async fetchStored(names: string[], mayArrive: boolean) {
+    const waits = mayArrive ? ARRIVAL_WAITS : [];
+    for (let round = 0; ; round++) {
+      let missing: unknown;
+      for (const fileName of names) {
+        try {
+          const raw = await this.fetchFileRaw(
+            `${this.s3Url}${this.s3FileBucket}`,
+            fileName,
+          );
+          return { raw, fileName };
+        } catch (error) {
+          if ((error as Error).name !== "NoSuchKey") throw error;
+          missing ??= error;
+        }
+      }
+      if (round >= waits.length) throw missing;
+      await this.wait(waits[round]);
     }
+  }
 
-    return raw;
+  async fetchFileRaw(bucket: string, key: string) {
+    return this.s3Files.send(
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      }),
+    );
   }
 
   deleteFile(name: string) {

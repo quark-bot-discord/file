@@ -1,4 +1,5 @@
-import { PassThrough } from "stream";
+import { PassThrough, Readable } from "stream";
+import { Upload } from "@aws-sdk/lib-storage";
 import { S3Client, NoSuchKey } from "@aws-sdk/client-s3";
 import { downloadFile as _downloadFile } from "./core/downloadFile.js";
 import { fetchFile as _fetchFile } from "./core/fetchFile.js";
@@ -21,6 +22,8 @@ export default class FileStorage {
     s3FileBucket: string;
     s3Files: S3Client;
     uploadConnections: NodeHttpHandler;
+    /** Every wait between tries goes through this. */
+    wait: (ms: number) => Promise<void>;
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
         s3Url: string;
         s3FileBucket: string;
@@ -52,6 +55,7 @@ export default class FileStorage {
         Metadata?: Record<string, string>;
     }): {
         writeStream: PassThrough;
+        upload: Upload;
         promise: Promise<import("@aws-sdk/client-s3").CompleteMultipartUploadCommandOutput>;
     };
     checkMaxAttachmentSize(premium_tier: number): number;
@@ -77,6 +81,11 @@ export default class FileStorage {
      * alert: who posted it, and their relevant data from the two weeks before.
      */
     evidence?: Omit<DetectionEvidence, "content">): Promise<import("@aws-sdk/client-s3").CompleteMultipartUploadCommandOutput>;
+    /**
+     * Upload what `stream` gives. A failure on either side stops the other and
+     * removes the parts already uploaded.
+     */
+    private uploadFrom;
     fetchFile(guild_id: string, channel_id: string, attachment_id: string, file_size: number, quark_premium: boolean, key?: string | null, extendedExpiration?: boolean, 
     /** Identifiers to include if the file is reported, e.g. message_id. */
     context?: Record<string, string>, 
@@ -86,12 +95,18 @@ export default class FileStorage {
         size: number | undefined;
         name: string;
     } | {
-        stream: import("stream").Readable;
+        stream: Readable;
         size: number | undefined;
         name: string;
     }>;
     /** The reason on a marker object, or undefined if there is no marker. */
     withheldMarker(fileName: string): Promise<string | undefined>;
+    /**
+     * The first of `names` that exists. A message deleted just after it was
+     * posted may be asked for while its file is still being copied or checked,
+     * so with `mayArrive` they are asked for again for 10 s.
+     */
+    private fetchStored;
     fetchFileRaw(bucket: string, key: string): Promise<import("@aws-sdk/client-s3").GetObjectCommandOutput>;
     deleteFile(name: string): Promise<import("@aws-sdk/client-s3").DeleteObjectCommandOutput>;
     bulkDeleteFiles(files: string[]): Promise<import("@aws-sdk/client-s3").DeleteObjectsCommandOutput>;
