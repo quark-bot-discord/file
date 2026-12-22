@@ -110,6 +110,7 @@ export default class FileStorage {
   s3Region: string;
   s3FileBucket: string;
   s3Files: S3Client;
+  s3Uploads: S3Client;
 
   constructor({
     s3Url,
@@ -177,6 +178,21 @@ export default class FileStorage {
 
     this.s3Files = s3Files;
 
+    // One client for every upload. A client per file opened a connection per
+    // file and left it open until the store closed it: about 0.2 GB in each
+    // main-bot worker (22 Dec 2026). The connections are shared now, so one
+    // that stops moving is closed after a minute and the upload tried again;
+    // left alone, 512 of those would stop every upload.
+    this.s3Uploads = new S3Client({
+      endpoint: s3Url,
+      region: s3Region,
+      credentials: { accessKeyId: s3AccessKeyId, secretAccessKey: s3SecretAccessKey },
+      requestHandler: new NodeHttpHandler({
+        socketTimeout: 60000,
+        httpsAgent: { keepAlive: true, maxSockets: 512 },
+      }),
+    });
+
     this.s3Files.send(
       new PutBucketLifecycleConfigurationCommand({
         Bucket: `${this.s3Url}${this.s3FileBucket}`,
@@ -231,11 +247,7 @@ export default class FileStorage {
     return {
       writeStream: pass,
       promise: new Upload({
-        client: new S3Client({
-          endpoint: this.s3Url,
-          region: this.s3Region,
-          credentials: this.s3Files.config.credentials,
-        }),
+        client: this.s3Uploads,
         params: {
           Bucket,
           Key,

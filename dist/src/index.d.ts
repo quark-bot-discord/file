@@ -19,6 +19,7 @@ export default class FileStorage {
     s3Region: string;
     s3FileBucket: string;
     s3Files: S3Client;
+    s3Uploads: S3Client;
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
         s3Url: string;
         s3FileBucket: string;
