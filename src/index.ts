@@ -438,7 +438,7 @@ export default class FileStorage {
       const scan: { verdict?: Verdict; file?: Buffer } = {};
 
       try {
-        const stream = await _downloadFile(
+        let stream: NodeJS.ReadableStream | null = await _downloadFile(
           url,
           encryptionKey,
           encryptionIv,
@@ -462,7 +462,18 @@ export default class FileStorage {
               if (scanned.verdict.status === "error" && key == null) {
                 let marked;
                 try {
-                  marked = await this.withheldMarker(fileName);
+                  marked =
+                    (await this.withheldMarker(fileName)) ??
+                    (await this.withheldMarker(
+                      this.getFileName(
+                        attachment_id,
+                        channel_id,
+                        guild_id,
+                        !quark_premium,
+                        key,
+                        extendedExpiration,
+                      ),
+                    ));
                 } catch (error) {
                   scanned.stream.destroy();
                   throw fromStore(error);
@@ -482,11 +493,14 @@ export default class FileStorage {
         metadata.sz = String(file_size);
         if (scan.verdict?.status === "clear") metadata[SCAN_METADATA] = "clear";
 
-        return await this.uploadFrom(stream, {
+        const upload = this.uploadFrom(stream, {
           Bucket: this.s3FileBucket,
           Key: fileName,
           Metadata: Object.keys(metadata).length !== 0 ? metadata : undefined,
         });
+        // A checked image is whole in memory: not kept for the next try's wait.
+        stream = null;
+        return await upload;
       } catch (error) {
         const verdict = scan.verdict;
         if (
@@ -604,8 +618,11 @@ export default class FileStorage {
     /** As for downloadFile. */
     evidence?: Omit<DetectionEvidence, "content">,
   ) {
-    // The name says which plan the server had when the file was saved.
-    const names = [quark_premium, !quark_premium].map((premium) =>
+    // The name says which plan the server had when the file was saved. An
+    // asset is read under the name in its row and no other.
+    const plans =
+      key == null ? [quark_premium, !quark_premium] : [quark_premium];
+    const names = plans.map((premium) =>
       this.getFileName(
         attachment_id,
         channel_id,

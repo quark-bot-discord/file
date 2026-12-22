@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { setImmediate as turn } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import FileStorage, { FileWithheld, Scanner } from "../dist/src/index.js";
 import { downloadFile } from "../dist/src/core/downloadFile.js";
 
@@ -16,6 +18,9 @@ const CHANNEL = "400000000000000001";
 const OLD = "600000000000000001";
 const snowflake = (age = 0) =>
   String((BigInt(Date.now() - age) - 1420070400000n) << 22n);
+
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc");
 
 const PNG = Buffer.concat([
   Buffer.from("89504e470d0a1a0a", "hex"),
@@ -79,6 +84,11 @@ before(async () => {
         res.writeHead(code, { "content-type": "application/xml" });
         res.end(`<Error><Code>${error}</Code></Error>`);
       };
+      if (req.method === "HEAD") {
+        const object = objects.get(name);
+        res.writeHead(object ? 200 : 404, object?.metadata);
+        return res.end();
+      }
       if (req.method === "GET") {
         reads.push(name);
         const object = objects.get(name);
@@ -221,11 +231,12 @@ it("an old file, or an id that is no snowflake, fails at once", async () => {
   assert.deepEqual(waits, []);
 });
 
-it("asset reads do not wait", async () => {
+it("an asset is asked for once, under its own name only", async () => {
   await assert.rejects(read(snowflake(), 10, false, "icon"), {
     name: "NoSuchKey",
   });
-  assert.equal(reads.length, 2);
+  assert.equal(reads.length, 1);
+  assert.match(reads[0], /^icon_0_/);
   assert.deepEqual(waits, []);
 });
 
@@ -418,6 +429,43 @@ it("a withheld file is reported once and never stored", async () => {
   assert.equal(objects.size, 1);
   assert.equal(marker.body.length, 0);
   assert.equal(marker.metadata["x-amz-meta-withheld"], "csam");
+});
+
+it("a file that matched before the plan changed is not stored when it cannot be checked", async () => {
+  scannerThat(true);
+  await assert.rejects(copy(OLD, PNG, { premium: true }), FileWithheld);
+  const names = [...objects.keys()];
+  files.scanner.frameHasher = async () => {
+    throw new Error("hasher down");
+  };
+  files.scanner.cache.clear();
+  await assert.rejects(copy(OLD, PNG, { premium: false }), FileWithheld);
+  mock.restoreAll();
+  assert.deepEqual([...objects.keys()], names);
+});
+
+it("a checked image is not kept in memory while the next try waits", async () => {
+  scannerThat(false);
+  refuse = { put: 3 };
+  let held;
+  const { uploadFrom } = files;
+  files.uploadFrom = function (stream, params) {
+    held ??= new WeakRef(stream);
+    return uploadFrom.call(this, stream, params);
+  };
+  let kept;
+  files.wait = async () => {
+    for (let i = 0; i < 5; i++) await turn();
+    gc();
+    kept = held.deref();
+  };
+  try {
+    await copy();
+  } finally {
+    delete files.uploadFrom;
+    mock.restoreAll();
+  }
+  assert.equal(kept, undefined);
 });
 
 it("a file checked on a second try is stored as checked", async () => {
