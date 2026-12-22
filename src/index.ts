@@ -840,7 +840,12 @@ export default class FileStorage {
     );
   }
 
-  async checkFileExists(
+  /**
+   * Whether a file is in the store. False only when the store says it is not
+   * there; any other failure is thrown, so that a caller can tell "there is no
+   * file" from "the store did not answer".
+   */
+  async lookUpFile(
     attachment_id: string,
     channel_id: string,
     guild_id: string,
@@ -866,8 +871,33 @@ export default class FileStorage {
       );
 
       return true;
-    } catch (error) {
-      return false;
+    } catch (error: any) {
+      if (
+        error?.name === "NotFound" ||
+        error?.$metadata?.httpStatusCode === 404
+      ) {
+        return false;
+      }
+      throw error;
     }
+  }
+
+  /** {@link lookUpFile}, with a failure of the store counted as "not there". */
+  async checkFileExists(
+    attachment_id: string,
+    channel_id: string,
+    guild_id: string,
+    quark_premium: boolean,
+    key: string | null = null,
+    extendedExpiration = false,
+  ) {
+    return this.lookUpFile(
+      attachment_id,
+      channel_id,
+      guild_id,
+      quark_premium,
+      key,
+      extendedExpiration,
+    ).catch(() => false);
   }
 }
