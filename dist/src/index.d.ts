@@ -6,6 +6,7 @@ import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
 import { FileWithheld, Scanner } from "./scan/index.js";
 import type { DetectionEvidence } from "./scan/index.js";
+import { NodeHttpHandler } from "@smithy/node-http-handler";
 export { checkMaxAttachmentSize, sortFiles, NoSuchKey, _fetchFile, _downloadFile, FileWithheld, Scanner, };
 export { ArachnidShieldMatcher, scanCredentialsSet, scannerFromEnv, } from "./scan/index.js";
 export { Quarantine, QuarantineNotFound, quarantineFromEnv, reportFieldsOf, } from "./quarantine/index.js";
@@ -19,7 +20,7 @@ export default class FileStorage {
     s3Region: string;
     s3FileBucket: string;
     s3Files: S3Client;
-    s3Uploads: S3Client;
+    uploadConnections: NodeHttpHandler;
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
         s3Url: string;
         s3FileBucket: string;

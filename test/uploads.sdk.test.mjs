@@ -1,7 +1,8 @@
 /**
  * downloadFile with the real S3 client (no mocks) against a local store: what
- * is stored, and how many connections the uploads use. These catch a client
- * made per file, which leaves a connection open for every file copied.
+ * is stored, how many connections the uploads use, and what happens when the
+ * store fails. These catch connections made per file, which stay open after
+ * it, and a retry limit shared by all files.
  */
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,7 +17,7 @@ const SMALL = randomBytes(200_000);
 const LARGE = randomBytes(12_000_000);
 
 let cdn, store, files;
-let uploads, sockets, dropNext;
+let uploads, sockets, dropNext, failing;
 
 const listen = (server) =>
   new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
@@ -38,6 +39,10 @@ before(async () => {
       if (dropNext) {
         dropNext = false;
         return req.socket.destroy();
+      }
+      if (failing()) {
+        res.writeHead(503);
+        return res.end();
       }
       uploads.push({
         method: req.method,
@@ -74,13 +79,14 @@ after(() => {
     server.closeAllConnections();
     server.close();
   }
-  files.s3Uploads.destroy();
+  files.uploadConnections.destroy();
 });
 
 beforeEach(() => {
   uploads = [];
   sockets = new Set();
   dropNext = false;
+  failing = () => false;
 });
 
 const copy = (id, name = "small", size = SMALL.length) =>
@@ -133,8 +139,21 @@ test("an upload whose connection breaks is sent again", async () => {
   assert.deepEqual(decrypt("800000000000000004", uploads[1].body, SMALL.length), SMALL);
 });
 
+test("a file is tried again after an outage in which many files failed", async () => {
+  failing = () => true;
+  const lost = await Promise.allSettled(
+    Array.from({ length: 40 }, (_, i) => copy(`9000000000000000${10 + i}`)),
+  );
+  assert.ok(lost.every((r) => r.status === "rejected"));
+  let errors = 1;
+  failing = () => errors-- > 0;
+  await copy("800000000000000005");
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(decrypt("800000000000000005", uploads[0].body, SMALL.length), SMALL);
+});
+
 test("a connection that stops moving is closed, and many files can go up at once", async () => {
-  const { socketTimeout, httpsAgent } = files.s3Uploads.config.requestHandler.httpHandlerConfigs();
+  const { socketTimeout, httpsAgent } = files.uploadConnections.httpHandlerConfigs();
   assert.equal(socketTimeout, 60_000);
   assert.equal(httpsAgent.maxSockets, 512);
   assert.equal(httpsAgent.keepAlive, true);

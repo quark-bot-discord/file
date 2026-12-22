@@ -110,7 +110,7 @@ export default class FileStorage {
   s3Region: string;
   s3FileBucket: string;
   s3Files: S3Client;
-  s3Uploads: S3Client;
+  uploadConnections: NodeHttpHandler;
 
   constructor({
     s3Url,
@@ -178,19 +178,13 @@ export default class FileStorage {
 
     this.s3Files = s3Files;
 
-    // One client for every upload. A client per file opened a connection per
-    // file and left it open until the store closed it: about 0.2 GB in each
-    // main-bot worker (22 Dec 2026). The connections are shared now, so one
-    // that stops moving is closed after a minute and the upload tried again;
-    // left alone, 512 of those would stop every upload.
-    this.s3Uploads = new S3Client({
-      endpoint: s3Url,
-      region: s3Region,
-      credentials: { accessKeyId: s3AccessKeyId, secretAccessKey: s3SecretAccessKey },
-      requestHandler: new NodeHttpHandler({
-        socketTimeout: 60000,
-        httpsAgent: { keepAlive: true, maxSockets: 512 },
-      }),
+    // Every upload uses these connections. When each file had its own, it left
+    // one open until the store closed it: about 0.2 GB in each main-bot worker
+    // (22 Dec 2026). One that does not move for a minute is closed and the
+    // request sent again: left alone, 512 of those would stop every upload.
+    this.uploadConnections = new NodeHttpHandler({
+      socketTimeout: 60000,
+      httpsAgent: { keepAlive: true, maxSockets: 512 },
     });
 
     this.s3Files.send(
@@ -247,7 +241,15 @@ export default class FileStorage {
     return {
       writeStream: pass,
       promise: new Upload({
-        client: this.s3Uploads,
+        // A client for each file, because a client allows a limited number of
+        // retries: with a shared one, a short outage used them up and the files
+        // after it were lost at their first error.
+        client: new S3Client({
+          endpoint: this.s3Url,
+          region: this.s3Region,
+          credentials: this.s3Files.config.credentials,
+          requestHandler: this.uploadConnections,
+        }),
         params: {
           Bucket,
           Key,
