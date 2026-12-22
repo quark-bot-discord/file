@@ -110,5 +110,12 @@ export default class FileStorage {
     fetchFileRaw(bucket: string, key: string): Promise<import("@aws-sdk/client-s3").GetObjectCommandOutput>;
     deleteFile(name: string): Promise<import("@aws-sdk/client-s3").DeleteObjectCommandOutput>;
     bulkDeleteFiles(files: string[]): Promise<import("@aws-sdk/client-s3").DeleteObjectsCommandOutput>;
+    /**
+     * Whether a file is in the store. False only when the store says it is not
+     * there; any other failure is thrown, so that a caller can tell "there is no
+     * file" from "the store did not answer".
+     */
+    lookUpFile(attachment_id: string, channel_id: string, guild_id: string, quark_premium: boolean, key?: string | null, extendedExpiration?: boolean): Promise<boolean>;
+    /** {@link lookUpFile}, with a failure of the store counted as "not there". */
     checkFileExists(attachment_id: string, channel_id: string, guild_id: string, quark_premium: boolean, key?: string | null, extendedExpiration?: boolean): Promise<boolean>;
 }

@@ -542,7 +542,12 @@ export default class FileStorage {
             },
         }));
     }
-    async checkFileExists(attachment_id, channel_id, guild_id, quark_premium, key = null, extendedExpiration = false) {
+    /**
+     * Whether a file is in the store. False only when the store says it is not
+     * there; any other failure is thrown, so that a caller can tell "there is no
+     * file" from "the store did not answer".
+     */
+    async lookUpFile(attachment_id, channel_id, guild_id, quark_premium, key = null, extendedExpiration = false) {
         const fileName = this.getFileName(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration);
         try {
             await this.s3Files.send(new HeadObjectCommand({
@@ -552,8 +557,16 @@ export default class FileStorage {
             return true;
         }
         catch (error) {
-            return false;
+            if (error?.name === "NotFound" ||
+                error?.$metadata?.httpStatusCode === 404) {
+                return false;
+            }
+            throw error;
         }
+    }
+    /** {@link lookUpFile}, with a failure of the store counted as "not there". */
+    async checkFileExists(attachment_id, channel_id, guild_id, quark_premium, key = null, extendedExpiration = false) {
+        return this.lookUpFile(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration).catch(() => false);
     }
 }
 //# sourceMappingURL=index.js.map
