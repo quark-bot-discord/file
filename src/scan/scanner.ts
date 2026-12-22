@@ -610,12 +610,16 @@ export class Scanner {
       detection.stage === "store"
         ? "before storing (the original may still be on Discord)"
         : detection.stage === "reupload"
-          ? "before re-upload (the stored copy is kept until it expires)"
+          ? detection.source === "assets"
+            ? "already stored (the job that found it deletes the stored copy)"
+            : "before re-upload (the stored copy is kept until it expires)"
           : `refused at upload on the dashboard${detection.route ? ` (${detection.route})` : ""}`;
     const where = [
       `Server \`${detection.guild_id}\``,
-      detection.channel_id && `channel \`${detection.channel_id}\``,
-      detection.attachment_id && `attachment \`${detection.attachment_id}\``,
+      detection.channel_id &&
+        `${detection.source === "assets" ? "belongs to" : "channel"} \`${detection.channel_id}\``,
+      detection.attachment_id &&
+        `${detection.source === "assets" ? "image" : "attachment"} \`${detection.attachment_id}\``,
       detection.user_id && `user \`${detection.user_id}\``,
     ].filter(Boolean);
     const lines = [

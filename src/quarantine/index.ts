@@ -1563,6 +1563,32 @@ function uploadUrl(route?: string) {
   return route && route.startsWith("/") ? `https://quark.bot${route}` : null;
 }
 
+/** What a picture kept by asset-storage is, by the key in its object name. */
+const ASSET_KINDS: Record<string, { is: string; ownerIs: string }> = {
+  mavatar: { is: "A member's server avatar", ownerIs: "Discord user ID" },
+  gicon: { is: "The server's icon", ownerIs: "Discord server ID" },
+  gbanner: { is: "The server's banner", ownerIs: "Discord server ID" },
+  ricon: { is: "The icon of a role", ownerIs: "Discord role ID" },
+  wavatar: { is: "The avatar of a webhook", ownerIs: "Discord webhook ID" },
+  eimage: { is: "The image of a scheduled event", ownerIs: "Discord event ID" },
+};
+
+/**
+ * An asset has no channel, message or attachment. Its detection carries the
+ * id of what it belongs to as `channel_id`, and its hash as `attachment_id`.
+ */
+function assetOf(d: Detection) {
+  if (d.source !== "assets") return null;
+  const key = /^2_([a-z]+)_[01]_/.exec(d.object ?? "")?.[1] ?? "";
+  const kind = ASSET_KINDS[key] ?? { is: "A picture", ownerIs: "Discord ID" };
+  return {
+    key,
+    is: kind.is,
+    belongs_to: d.channel_id ? `${kind.ownerIs} ${d.channel_id}` : null,
+    image_hash: d.attachment_id ?? null,
+  };
+}
+
 /**
  * The report's fields from an item: Schedule 1, "where available", in the
  * order the report is made (reporter, urgency, the user, the content and how
@@ -1581,9 +1607,11 @@ export function reportFieldsOf(
 ) {
   const s = item.subject;
   const d = item.detection;
-  const userId = s.user_id ?? d.user_id;
+  const asset = item.intake ? null : assetOf(d);
+  const userId =
+    s.user_id ?? d.user_id ?? (asset?.key === "mavatar" ? d.channel_id : undefined);
   const guildId = s.guild_id ?? d.guild_id;
-  const channelId = s.channel_id ?? d.channel_id;
+  const channelId = asset ? undefined : (s.channel_id ?? d.channel_id);
   const billing = extra.billing;
   const billingHas = (key: "email" | "phone" | "name" | "address") =>
     !!billing?.some(
@@ -1683,6 +1711,8 @@ export function reportFieldsOf(
           : "As reported to Quark"
         : d.stage === "upload"
           ? `Upload to the quark.bot dashboard${s.route ? ` (${s.route})` : ""}`
+          : asset
+            ? `${asset.is} in a Discord server, stored by Quark for its logs`
           : d.stage === "store"
             ? "Attachment posted in a Discord server, checked when Quark stored it for its logs"
             : "Attachment stored by Quark, checked before Quark re-posted it in a log",
@@ -1695,7 +1725,8 @@ export function reportFieldsOf(
       discord_server_name: s.guild_name ?? null,
       discord_channel_id: channelId ?? null,
       discord_message_id: s.message_id ?? null,
-      discord_attachment_id: s.attachment_id ?? d.attachment_id ?? null,
+      discord_attachment_id: asset ? null : (s.attachment_id ?? d.attachment_id ?? null),
+      ...(asset ? { asset: { belongs_to: asset.belongs_to, image_hash: asset.image_hash } } : {}),
     },
     "7_relevant_data_two_weeks": {
       at_match: item.relevant_data ?? null,

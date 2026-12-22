@@ -102,6 +102,14 @@ const WITHHELD_METADATA = "withheld";
 /** S3 user-metadata key set to "clear" on a file that passed the check when stored. */
 const SCAN_METADATA = "scan";
 
+/** A member's avatar (key `mavatar`) is stored under the member's own id. */
+const assetUser = (key: string | null, ownerId: string) =>
+  key === "mavatar" ? String(ownerId) : undefined;
+
+/** Assets are given one fixed size, which says nothing about the file. */
+const declaredBytes = (key: string | null, size: number) =>
+  key == null ? size : undefined;
+
 export default class FileStorage {
   downloadIp?: string;
   encryptionSecret?: string;
@@ -453,13 +461,13 @@ export default class FileStorage {
             guild_id: String(guild_id),
             channel_id: String(channel_id),
             attachment_id: String(attachment_id),
-            user_id: context?.user_id,
+            user_id: context?.user_id ?? assetUser(key, channel_id),
             object: fileName,
             context,
             hashes: verdict.hashes,
             frames: verdict.frames,
           },
-          { ...evidence, content: scan.file, declaredBytes: file_size },
+          { ...evidence, content: scan.file, declaredBytes: declaredBytes(key, file_size) },
         );
       }
       throw error;
@@ -603,13 +611,13 @@ export default class FileStorage {
           guild_id: String(guild_id),
           channel_id: String(channel_id),
           attachment_id: String(attachment_id),
-          user_id: context?.user_id,
+          user_id: context?.user_id ?? assetUser(key, channel_id),
           object: fileName,
           context,
           hashes: verdict.hashes,
           frames: verdict.frames,
         },
-        { ...evidence, content: scanned.file, declaredBytes: file_size },
+        { ...evidence, content: scanned.file, declaredBytes: declaredBytes(key, file_size) },
       );
       throw new FileWithheld(verdict.category, "reupload");
     }

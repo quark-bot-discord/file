@@ -399,6 +399,10 @@ export declare class Quarantine {
             all_frame_hashes_base64: string[];
         };
         "6_when_and_where": {
+            asset?: {
+                belongs_to: string | null;
+                image_hash: string | null;
+            } | undefined;
             posted_or_uploaded_at: string;
             detected_at: string;
             where: string;
@@ -666,6 +670,10 @@ export declare function reportFieldsOf(item: QuarantineRecord | QuarantineItem, 
         all_frame_hashes_base64: string[];
     };
     "6_when_and_where": {
+        asset?: {
+            belongs_to: string | null;
+            image_hash: string | null;
+        } | undefined;
         posted_or_uploaded_at: string;
         detected_at: string;
         where: string;
