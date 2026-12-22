@@ -59,11 +59,12 @@ static unsigned long buffers(int width, int height) {
 EXPORT("prepare") u8 *prepare(int width, int height, int channels) {
   unsigned long base = ((unsigned long)&__heap_base + 31) & ~31ul;
   unsigned long pixels = (unsigned long)width * height * channels + 16;
-  unsigned long end = base + buffers(width, height) + pixels;
+  unsigned long work = height < SMALLEST ? 0 : buffers(width, height);
+  unsigned long end = base + work + pixels;
   unsigned long pages = (end + 65535) >> 16, now = __builtin_wasm_memory_size(0);
   if (pages > now && __builtin_wasm_memory_grow(0, pages - now) == (unsigned long)-1)
     return 0;
-  return (u8 *)(base + buffers(width, height));
+  return (u8 *)(base + work);
 }
 
 static inline v4 load4(const float *p) { return *(const v4u *)p; }
@@ -305,6 +306,14 @@ static int kept_index(int i, int length) {
 EXPORT("run") int run(const u8 *pixels, int width, int height, int channels) {
   for (int i = 0; i < 32; i++) hash[i] = 0;
   if (width < SMALLEST || height < SMALLEST) return 0;
+  /* Meta's code takes a picture of this size as it is. The blur would add and
+     subtract each value once, which changes its last bits. */
+  if (width == SIDE && height == SIDE) {
+    for (int i = 0; i < SIDE; i++)
+      grey(pixels + (long)i * SIDE * channels, SIDE, channels, kept[i]);
+    write_hash();
+    return quality_of();
+  }
   const int stride = (int)(row_bytes(width) / sizeof(float));
   const int window = blur_window(width);
   float *memory = (float *)(((unsigned long)&__heap_base + 31) & ~31ul);

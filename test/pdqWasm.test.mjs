@@ -99,6 +99,22 @@ test("the hash and quality are Meta's for 500 pictures of any size", () => {
   }
 });
 
+test("64x64 pictures, which Meta's code does not blur, are the same too", () => {
+  for (let i = 0; i < 400; i++) {
+    const period = 1 + (i % 16);
+    const [a, b] = [0, 1].map(() => [0, 1, 2].map(() => random() * 256));
+    const down = i % 3 === 0;
+    const data = new Uint8Array(64 * 64 * 3);
+    for (let y = 0; y < 64; y++)
+      for (let x = 0; x < 64; x++)
+        data.set(
+          Math.floor((down ? y : x) / period) % 2 ? a : b,
+          (y * 64 + x) * 3,
+        );
+    same({ data, width: 64, height: 64, channels: 3 }, `stripes ${i}`);
+  }
+});
+
 test("a large picture before a small one does not change the small one's hash", () => {
   const small = picture(200, 150, 3, "waves");
   const before = pdqOfPixels(small);
@@ -114,6 +130,31 @@ test("pixels that do not fit the size, and other channel counts, are refused", (
     [{ width: 15, height: 10, channels: 2 }, /Cannot hash 2 channels/],
   ])
     assert.throws(() => pdqOfPixels({ data, ...size }), message);
+});
+
+test("a program that gives another hash is not used: images count as not checked", async () => {
+  const { WebAssembly } = globalThis;
+  const { Instance } = WebAssembly;
+  WebAssembly.Instance = function (module) {
+    const { exports } = new Instance(module);
+    return {
+      exports: {
+        ...exports,
+        run: (at, width, height, channels) =>
+          exports.run(at + 1, width, height, channels),
+      },
+    };
+  };
+  try {
+    const fresh = await import("../dist/src/scan/pdqWasm.js?wrong");
+    assert.throws(
+      () => fresh.pdqOfPixels(picture(100, 100, 3, "waves")),
+      (error) =>
+        error instanceof fresh.PdqUnavailable && /built-in/.test(error.message),
+    );
+  } finally {
+    WebAssembly.Instance = Instance;
+  }
 });
 
 test("the program in the library is built from the source beside it", () => {

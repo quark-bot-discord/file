@@ -13,7 +13,7 @@ export declare class PdqUnavailable extends Error {
  * that needs about a tenth of the time and no full-size buffers. The hash has
  * the most significant byte first, as Meta's tools print it.
  */
-export declare function pdqOfPixels({ data, width, height, channels }: Pixels): {
+export declare function pdqOfPixels(pixels: Pixels): {
     hash: Uint8Array;
     quality: number;
 };
