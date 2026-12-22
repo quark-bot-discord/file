@@ -3,12 +3,12 @@ import { createZstdDecompress, createBrotliDecompress } from "zlib";
 import { Transform, PassThrough } from "stream";
 
 /**
- * The writer of the zstd files ended each of them with this empty frame. Node
- * cannot read it when a chunk ends inside it ("Unknown frame descriptor"), and
- * the cipher gives its last block as a chunk of its own, so half of these files
- * failed. It holds nothing, so it is left out.
+ * Many zstd files end with an empty frame of this many bytes. Node cannot read
+ * it when a chunk ends inside it ("Unknown frame descriptor"), and the cipher
+ * gives its last block as a chunk of its own, so half of those files failed. The
+ * end of a zstd file is therefore written in one piece.
  */
-const EMPTY_LAST_FRAME = Buffer.from("28b52ffd2000010000", "hex");
+const EMPTY_LAST_FRAME_BYTES = 9;
 
 /**
  * Fetches a file from a stream, decrypts it, and decompresses it
@@ -26,8 +26,7 @@ export function fetchFile(
 ): NodeJS.ReadableStream {
   const decrypted = stream.pipe(createDecipheriv("aes-256-cbc", key, iv));
 
-  // The end of a zstd file, kept back until it is known whether it is the empty
-  // frame. Null for the other formats.
+  // The last bytes so far of a zstd file. Null for the other formats.
   let held: Buffer | null = null;
 
   // Transform stream to read indicator byte and decompress with appropriate algorithm
@@ -78,7 +77,7 @@ export function fetchFile(
 
       if (held) {
         const data = Buffer.concat([held, chunk]);
-        const end = Math.max(0, data.length - EMPTY_LAST_FRAME.length);
+        const end = Math.max(0, data.length - EMPTY_LAST_FRAME_BYTES);
         held = data.subarray(end);
         chunk = data.subarray(0, end);
       }
@@ -92,7 +91,7 @@ export function fetchFile(
     flush(callback) {
       // @ts-ignore
       if (this.decompressor) {
-        if (held && !held.equals(EMPTY_LAST_FRAME)) {
+        if (held?.length) {
           // @ts-ignore
           this.decompressor.write(held);
         }
