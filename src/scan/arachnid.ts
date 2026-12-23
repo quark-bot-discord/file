@@ -15,6 +15,27 @@ function isPrivate({ protocol, hostname }: URL) {
   );
 }
 
+/**
+ * After a request that failed, how long `mayAsk` says no: doubled with each
+ * further failure, up to the second figure.
+ */
+const PAUSE_MS = 10_000;
+const LONGEST_PAUSE_MS = 60_000;
+
+/** A service that did not answer: until when it is not asked. */
+interface Outage {
+  waitMs: number;
+  until: number;
+  /** One caller is asking, and has until then for it. */
+  isProbed: boolean;
+}
+
+/**
+ * By address and credentials, for every matcher in this process: a host has a
+ * FileStorage, and so a matcher, for each of its buckets.
+ */
+const outages = new Map<string, Outage>();
+
 interface Pending {
   resolve: (match: Match | null) => void;
   reject: (error: Error) => void;
@@ -65,6 +86,46 @@ export class ArachnidShieldMatcher implements Matcher {
     this.batchSize = batchSize;
   }
 
+  private get service() {
+    return `${this.url} ${this.authorization}`;
+  }
+
+  /** The service failed a moment ago, and nobody has to find that out again. */
+  get isPaused(): boolean {
+    const outage = outages.get(this.service);
+    return !!outage && Date.now() < outage.until;
+  }
+
+  /**
+   * For a caller that does without an answer rather than wait for it: no
+   * during a pause, and after it yes to one caller, whose request shows
+   * whether the service is back. `lookup` itself always asks.
+   */
+  mayAsk(): boolean {
+    if (this.isPaused) return false;
+    const outage = outages.get(this.service);
+    if (outage) {
+      outage.isProbed = true;
+      // Should that caller never ask, the next one does.
+      outage.until = Date.now() + Math.max(this.timeoutMs, PAUSE_MS);
+    }
+    return true;
+  }
+
+  private noteFailure() {
+    const outage = outages.get(this.service);
+    // One of several that were on their way when the first of them failed.
+    if (outage && !outage.isProbed && this.isPaused) return;
+    const waitMs = outage
+      ? Math.min(outage.waitMs * 2, LONGEST_PAUSE_MS)
+      : PAUSE_MS;
+    outages.set(this.service, {
+      waitMs,
+      until: Date.now() + waitMs,
+      isProbed: false,
+    });
+  }
+
   lookup(hash: Buffer): Promise<Match | null> {
     if (this.refused) return Promise.reject(new Error(this.refused));
     const key = hash.toString("base64");
@@ -87,6 +148,7 @@ export class ArachnidShieldMatcher implements Matcher {
 
     this.send([...batch.keys()]).then(
       (scanned) => {
+        outages.delete(this.service);
         for (const [hash, waiting] of batch) {
           const entry = scanned[hash];
           // A hash the service did not answer for has not been checked.
@@ -111,6 +173,7 @@ export class ArachnidShieldMatcher implements Matcher {
         }
       },
       (error: Error) => {
+        this.noteFailure();
         for (const waiting of batch.values())
           waiting.forEach((w) => w.reject(error));
       },

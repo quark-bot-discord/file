@@ -38,6 +38,10 @@ export interface FrameMatch {
 export interface Matcher {
   name: string;
   lookup(hash: Buffer): Promise<Match | null>;
+  /** Set while the service is not asked again, after it failed. */
+  readonly isPaused?: boolean;
+  /** Whether a caller that can do without an answer is to ask now. */
+  mayAsk?(): boolean;
 }
 
 export type Verdict =
@@ -609,11 +613,15 @@ export class Scanner {
    * and handed back as a new stream over the same bytes. Anything that is not
    * read into memory is handed back as the same stream, unread.
    * Rejects only if the stream itself fails or stalls.
+   *
+   * `isOptional`: while the matcher does not answer, the file is not checked
+   * and nobody waits for that.
    */
   async scanStream(
     source: NodeJS.ReadableStream,
     size: number,
     stage: ScanStage,
+    { isOptional = false }: { isOptional?: boolean } = {},
   ): Promise<{ verdict: Verdict; stream: Readable; file?: Buffer }> {
     const stream = source as Readable;
     const unread = (verdict: Verdict) => ({
@@ -648,6 +656,8 @@ export class Scanner {
     if (!(await this.acquire(stage === "store" ? this.maxWaiting : Infinity)))
       return unread({ status: "error", reason: "busy" });
     try {
+      if (isOptional && this.matcher.mayAsk?.() === false)
+        return unread({ status: "error", reason: "matcher_unavailable" });
       const file = await readAll(stream, this.maxBytes, this.readTimeoutMs);
       return {
         verdict: await this.check(file, stage),

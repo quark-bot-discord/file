@@ -1424,6 +1424,143 @@ test("NCA: while the file is damaged, further matches still go in a supplementar
   }
 });
 
+/** An item with its first report (NCA-1), sent without the file, and what is stored about it. */
+async function reportedOnce() {
+  const r = await reportable();
+  await r.quarantine.submitToNca(r.id, "admin:1", r.config, {}, { withoutFile: "refused" });
+  const stored = (name) => JSON.parse(unseal(KEY, name, r.client.objects.get(name)).toString("utf8"));
+  const byHand = (reference, more = {}) =>
+    r.quarantine.recordReport(r.id, { reference, reportedAt: "2026-11-05T10:00:00Z", ...more }, "admin:1");
+  return { ...r, stored, byHand, submitted: () => r.client.objects.get(`items/${r.id}/submitted`) };
+}
+const lostAnswer = async () => {
+  throw new Error("socket hang up");
+};
+
+test("NCA: a supplementary report whose end is not known is settled by its reference, and the first report stays", async () => {
+  const r = await reportedOnce();
+  const other = await r.quarantine.put({
+    detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }),
+    content: Buffer.from("another"),
+    subject: {},
+  });
+  const [first, submitted] = [(await r.item()).report, r.submitted()];
+  r.during(lostAnswer);
+  await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "system:auto-report", r.config), /hang up/));
+  const open = (await r.item()).nca;
+  assert.deepEqual([open.error.uncertain, open.sending_supplement.with_file], [true, true]);
+
+  const record = await r.byHand("NCA-2");
+  const { file_not_sent, ...rest } = first;
+  assert.equal(file_not_sent, "refused");
+  assert.deepEqual(record.report, rest, "the file went with the supplementary report");
+  assert.equal(r.submitted(), submitted);
+  const [{ reason, ...entry }] = record.supplementary;
+  assert.match(reason, /^NCA-1 was sent without the file/);
+  assert.deepEqual(entry, { reference: "NCA-2", reported_at: "2026-11-05T10:00:00.000Z", recorded_by: "admin:1", included: [other] });
+  assert.deepEqual(Object.values(JSON.parse(JSON.stringify(record.nca))).filter((v) => typeof v === "object"), []);
+  assert.equal(record.nca.sending_supplement, undefined);
+  const kept = r.stored(`references/${r.id}`);
+  assert.deepEqual([kept.reference, kept.supplementary], ["NCA-1", ["NCA-2"]]);
+  assert.equal(r.stored(`items/${r.id}/submitted-1`).supplements, "NCA-1");
+  await errorsOf(async () => assert.equal((await r.quarantine.list("admin:1")).find((i) => i.id === other).included_in.reference, "NCA-2"));
+  await assert.rejects(r.quarantine.submitSupplementary(r.id, "system:auto-report", r.config), /Nothing to supplement/);
+  assert.equal(r.sends(), 2);
+});
+
+test("NCA: a further report made on the portal is recorded beside the first, with whether the file went with it", async () => {
+  for (const isFileSent of [undefined, true]) {
+    const r = await reportedOnce();
+    r.clock.t += 30 * DAY;
+    const reportedAt = new Date(r.clock.t).toISOString();
+    const record = await r.byHand("NCA-2", { reportedAt, isFileSent });
+    assert.equal(record.report.reference, "NCA-1");
+    assert.equal(record.report.file_not_sent, isFileSent ? undefined : "refused");
+    assert.deepEqual(record.supplementary.map((s) => [s.reference, s.reason]), [["NCA-2", "recorded by hand"]]);
+    assert.equal(record.expires_at.slice(0, 10), "2027-12-05");
+    assert.equal(r.stored(`references/${r.id}`).expires_at.slice(0, 4), "2031");
+    await assert.rejects(r.byHand("NCA-2"), /NCA-2 is recorded for it already/);
+    await assert.rejects(r.byHand("NCA-1"), /NCA-1 is recorded for it already/);
+    assert.equal((await r.item()).supplementary.length, 1);
+  }
+});
+
+test("NCA: the reference of the first report does not settle a supplementary one", async () => {
+  const r = await reportedOnce();
+  r.during(lostAnswer);
+  await errorsOf(() => r.quarantine.submitSupplementary(r.id, "admin:1", r.config).catch(() => {}));
+  await assert.rejects(r.byHand("NCA-1"), /A supplementary report has a reference of its own/);
+  const { nca, report } = await r.item();
+  assert.deepEqual([nca.error.uncertain, report.file_not_sent], [true, "refused"]);
+});
+
+test("NCA: a supplementary report that could be written only in part is completed by its reference, and is there once", async () => {
+  for (const part of ["references/", "submitted-1"]) {
+    const r = await reportedOnce();
+    const config = {
+      ...r.config,
+      fetchImpl: async () => new Response(JSON.stringify({ referralID: "r2", referralFriendlyID: "NCA-2", reportID: 2 }), { status: 200 }),
+    };
+    const rule = refusing(r.client);
+    rule.refused = (name) => name.includes(part);
+    await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", config), /as NCA-2, but that could not be recorded/));
+    rule.refused = () => false;
+    assert.equal((await r.item()).nca.error.uncertain, true);
+    const record = await r.byHand("NCA-2");
+    assert.deepEqual(record.supplementary.map((s) => [s.reference, s.referral_id]), [["NCA-2", "r2"]]);
+    assert.equal(record.nca.error, undefined);
+    assert.deepEqual(r.stored(`references/${r.id}`).supplementary, ["NCA-2"]);
+    assert.equal(r.stored(`items/${r.id}/submitted-1`).reference, "NCA-2");
+  }
+});
+
+test("NCA: a first report whose record was written, but not the answer to that, is settled by its reference", async () => {
+  const r = await reportable();
+  const { send } = r.client;
+  let writes = 0;
+  r.client.send = async (command) => {
+    const answer = await send(command);
+    if (command.constructor.name === "PutObjectCommand" && command.input.Key.endsWith("/record") && ++writes === 2)
+      throw new Error("socket hang up");
+    return answer;
+  };
+  await errorsOf(() => assert.rejects(r.quarantine.submitToNca(r.id, "admin:1", r.config), /could not be recorded/));
+  const before = await r.item();
+  assert.deepEqual([before.report.reference, before.nca.error.uncertain], ["NCA-1", true]);
+  const record = await r.quarantine.recordReport(r.id, { reference: "NCA-1", reportedAt: "2026-11-05T09:59:00Z" }, "admin:1");
+  assert.deepEqual([record.report, record.supplementary, record.nca.error], [before.report, undefined, undefined]);
+});
+
+test("NCA: a reference recorded while the report is being sent does not hide the one that comes back", async () => {
+  const r = await reportable();
+  r.during(async () => {
+    await r.quarantine.recordReport(r.id, { reference: "NCA-0", reportedAt: "2026-11-05T09:59:00Z" }, "admin:1");
+  });
+  const { record } = await r.quarantine.submitToNca(r.id, "admin:2", r.config);
+  assert.equal(record.report.reference, "NCA-0");
+  assert.deepEqual(record.supplementary.map((s) => [s.reference, s.referral_id]), [["NCA-1", "r"]]);
+});
+
+test("NCA: no supplementary report while the first reference is not known; a person records that first", async () => {
+  const d = await withDamaged();
+  await d.quietly(() => d.quarantine.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));
+  await d.quietly(() => d.wrongKey.markMediaMissing(d.damaged, "NCA email", "admin:1"));
+  const { calls, fetchImpl } = typedFetch(okN);
+  for (const actor of ["admin:1", "system:auto-report"])
+    await d.quietly(() =>
+      assert.rejects(d.wrongKey.submitSupplementary(d.damaged, actor, { ...NCA, fetchImpl }), /reference of its first report is not known/),
+    );
+  assert.equal(calls.length, 0);
+
+  const record = await d.quietly(() =>
+    d.wrongKey.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"),
+  );
+  assert.deepEqual([record.report.reference, record.supplementary], ["NCA-7", undefined]);
+  assert.equal(record.report.media_missing.note, "NCA email", "the file is still owed");
+  await d.quietly(() => d.wrongKey.submitSupplementary(d.damaged, "admin:1", { ...NCA, fetchImpl }));
+  assert.equal(calls[0].submission.reportedInformation.incidentSummary.relatedPreviousReferrals.split(",").includes("NCA-7"), true);
+});
+
 test("NCA: a match that went with a report is not sent again when the mark on it could not be written", async () => {
   for (const how of ["report", "supplementary", "unknown"]) {
     const r = await reportable();

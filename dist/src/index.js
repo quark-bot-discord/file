@@ -270,6 +270,15 @@ export default class FileStorage {
         const keyVersion = this.encryptionSecret && key == null ? 2 : 1;
         const { key: encryptionKey, iv: encryptionIv } = this.getEncryptionKeys(guild_id, channel_id, attachment_id, file_size, keyVersion);
         const scanner = this.scanner;
+        // An asset is handed out without a second look: what could not be checked
+        // is not stored. While the service is down nobody waits to be told so.
+        const mustBeChecked = key != null && !!scanner?.failClosed;
+        const refuseUnchecked = (reason) => {
+            scanner?.noteUnchecked(reason, "store", "withheld");
+            return new FileWithheld("unchecked", "store");
+        };
+        if (mustBeChecked && scanner?.matcher.isPaused)
+            throw refuseUnchecked("matcher_unavailable");
         for (let attempt = 1;; attempt++) {
             // Set by the callback below; a property so the compiler does not assume
             // it is still undefined afterwards. New each try: it describes the bytes
@@ -278,7 +287,7 @@ export default class FileStorage {
             try {
                 let stream = await _downloadFile(url, encryptionKey, encryptionIv, this.downloadIp, scanner &&
                     (async (body) => {
-                        const scanned = await scanner.scanStream(body, file_size, "store");
+                        const scanned = await scanner.scanStream(body, file_size, "store", { isOptional: key != null });
                         scan.verdict = scanned.verdict;
                         if (scanned.verdict.status === "match")
                             scan.file = scanned.file;
@@ -286,15 +295,9 @@ export default class FileStorage {
                             scanned.stream.destroy();
                             throw new FileWithheld(scanned.verdict.category, "store");
                         }
-                        // An asset is handed out without a second look: with no check at
-                        // all in this process it is not stored.
-                        if (scanned.verdict.status === "error" &&
-                            key != null &&
-                            scanner.unavailable &&
-                            scanner.failClosed) {
+                        if (scanned.verdict.status === "error" && mustBeChecked) {
                             scanned.stream.destroy();
-                            scanner.noteUnchecked(scanned.verdict.reason, "store", "withheld");
-                            throw new FileWithheld("unchecked", "store");
+                            throw refuseUnchecked(scanned.verdict.reason);
                         }
                         // An image that could not be checked this time must not replace
                         // the marker left when an earlier download of it matched (a

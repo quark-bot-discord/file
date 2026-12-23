@@ -38,6 +38,7 @@ let objects, puts, beforePut, served;
 let alerts, hookAnswer, hookPauses, onAlert;
 let lines, counted, stopCounting;
 let known, away;
+let cdnAsked = 0;
 /** Whether the store stops in the middle of this read. */
 let stalls;
 
@@ -55,6 +56,7 @@ const bodyOf = async (req) => {
 
 before(async () => {
   cdn = http.createServer((req, res) => {
+    cdnAsked++;
     res.writeHead(200, {
       "content-type": "image/png",
       "content-length": served.length,
@@ -1106,6 +1108,188 @@ it("without credentials an image of an asset is not stored at all, because it is
   objects.clear();
   await copy(files, asset);
   assert.equal(objects.size, 1, "other files are as before");
+});
+
+/** The hash service. `mode`: a status to answer with, "hang", or null for an answer. */
+async function hashService(t, { timeoutMs = 2000 } = {}) {
+  const service = { mode: null, asked: 0, onAsked: () => {} };
+  const open = new Set();
+  const server = http.createServer(async (req, res) => {
+    const { hashes } = JSON.parse(await bodyOf(req));
+    service.asked++;
+    service.onAsked();
+    if (service.mode === "hang") return open.add(res);
+    if (service.mode) return res.writeHead(service.mode).end("{}");
+    return res.end(
+      JSON.stringify({
+        scanned_hashes: Object.fromEntries(
+          hashes.map((hash) => [hash, { classification: "no-known-match" }]),
+        ),
+      }),
+    );
+  });
+  const baseUrl = await listen(server);
+  const stop = () => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  };
+  t.after(stop);
+  /** A FileStorage like each of a host's: with a scanner of its own. */
+  const files = (options) =>
+    process_({
+      matcher: new ArachnidShieldMatcher({
+        username: "u",
+        password: "p",
+        baseUrl,
+        timeoutMs,
+      }),
+      ...options,
+    });
+  return Object.assign(service, {
+    files,
+    stop,
+    start: () =>
+      new Promise((resolve) =>
+        server.listen(Number(new URL(baseUrl).port), "127.0.0.1", resolve),
+      ),
+    failAll: () => {
+      service.mode = null;
+      for (const res of open) res.writeHead(503).end("{}");
+      open.clear();
+    },
+  });
+}
+const asset = { key: "mavatar" };
+const uncheckedAsset = (reason) =>
+  seen("unchecked", { stage: "store", outcome: "withheld", reason });
+
+for (const mode of [401, 403, 429, 500, 503, "hang", "refused"])
+  it(`an image of an asset is not stored when the service fails (${mode}), nobody waits for that twice, and it recovers`, async (t) => {
+    const service = await hashService(t, mode === "hang" && { timeoutMs: 100 });
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    if (mode === "refused") await service.stop();
+    else service.mode = mode;
+    const files = service.files();
+    await assert.rejects(copy(files, asset), (error) => {
+      assert.equal(error.stage, "store");
+      return withheld("unchecked")(error);
+    });
+    assert.equal(objects.size, 0);
+    assert.equal(uncheckedAsset("matcher_unavailable"), 1);
+    assert.ok(lines.some((line) => line.includes("WITHHELD UNCHECKED")));
+
+    // The pause holds for the other buckets of the process, too.
+    const { asked } = service;
+    const loads = cdnAsked;
+    for (const other of [files, service.files()])
+      await assert.rejects(copy(other, asset), withheld("unchecked"));
+    assert.deepEqual([service.asked, cdnAsked], [asked, loads]);
+    assert.equal(uncheckedAsset("matcher_unavailable"), 3);
+
+    // An attachment is checked again when it is read: it goes on as before.
+    await copy(files);
+    const [attachment] = objects.values();
+    assert.equal(attachment.metadata["x-amz-meta-scan"], undefined);
+    if (mode !== "refused") assert.equal(service.asked, asked + 1);
+    objects.clear();
+
+    if (mode === "refused") await service.start();
+    service.mode = null;
+    mock.timers.tick(60_000);
+    await copy(files, asset);
+    const [stored] = objects.values();
+    assert.equal(stored.metadata["x-amz-meta-scan"], "clear");
+    await copy(service.files(), asset);
+  });
+
+it("an image of an asset is not stored whatever the reason that it was not checked, unless the fail mode is open", async () => {
+  const undecodable = async () => {
+    throw new Error("not a picture");
+  };
+  for (const [reason, options] of [
+    ["undecodable", { frameHasher: undecodable }],
+    ["too_large", { maxBytes: 100 }],
+    ["busy", { concurrency: 0, maxWaiting: 0 }],
+  ]) {
+    await assert.rejects(
+      copy(process_(options), asset),
+      withheld("unchecked"),
+      reason,
+    );
+    assert.equal(objects.size, 0);
+    assert.equal(uncheckedAsset(reason), 1);
+    await copy(process_({ ...options, failClosed: false }), asset);
+    assert.equal(objects.size, 1);
+    objects.clear();
+  }
+});
+
+it("after the pause one image asks the service, and the others do not wait for it", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const files = service.files({ concurrency: 10 });
+  service.mode = 503;
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  mock.timers.tick(10_000);
+  service.mode = "hang";
+  const isAsked = new Promise((resolve) => (service.onAsked = resolve));
+  const probe = copy(files, asset);
+  probe.catch(() => {});
+  await isAsked;
+  for (const other of [files, files, service.files()])
+    await assert.rejects(copy(other, asset), withheld("unchecked"));
+  assert.equal(service.asked, 2);
+  service.failAll();
+  await assert.rejects(probe, withheld("unchecked"));
+
+  // It failed again, so the pause is twice as long.
+  mock.timers.tick(19_999);
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  assert.equal(service.asked, 2);
+  mock.timers.tick(1);
+  await copy(files, asset);
+  assert.equal(service.asked, 3);
+});
+
+it("images of assets that wait for their turn when the service fails do not ask it again", async (t) => {
+  const service = await hashService(t);
+  const files = service.files({ concurrency: 1 });
+  service.mode = 503;
+  const results = await Promise.allSettled(
+    Array.from({ length: 5 }, () => copy(files, asset)),
+  );
+  for (const { reason } of results) assert.ok(withheld("unchecked")(reason));
+  assert.equal(service.asked, 1);
+});
+
+it("the pause grows to one minute and no further, and a picture that never asks does not keep it", async () => {
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const fetches = mock.method(globalThis, "fetch", async () => {
+    throw new Error("nobody there");
+  });
+  const matcher = new ArachnidShieldMatcher({
+    username: "u",
+    password: "p",
+    baseUrl: "https://pause.test/",
+    batchWindowMs: 0,
+  });
+  assert.ok(matcher.mayAsk());
+  for (const seconds of [10, 20, 40, 60, 60]) {
+    await assert.rejects(matcher.lookup(Buffer.alloc(32)), /nobody there/);
+    mock.timers.tick(seconds * 1000 - 1);
+    assert.deepEqual([matcher.isPaused, matcher.mayAsk()], [true, false]);
+    mock.timers.tick(1);
+    assert.deepEqual([matcher.isPaused, matcher.mayAsk()], [false, true]);
+    assert.equal(matcher.mayAsk(), false, "one asks");
+  }
+  mock.timers.tick(10_000);
+  assert.ok(matcher.mayAsk(), "it did not ask: the next one does");
+  fetches.mock.mockImplementation(async () =>
+    Response.json({ scanned_hashes: {} }),
+  );
+  // Answered, though not for this hash.
+  await assert.rejects(matcher.lookup(Buffer.alloc(32)), /no result/);
+  assert.ok(matcher.mayAsk() && matcher.mayAsk());
 });
 
 it("without credentials only an explicit open fail mode hands images out", async () => {

@@ -310,8 +310,11 @@ export class Scanner {
      * and handed back as a new stream over the same bytes. Anything that is not
      * read into memory is handed back as the same stream, unread.
      * Rejects only if the stream itself fails or stalls.
+     *
+     * `isOptional`: while the matcher does not answer, the file is not checked
+     * and nobody waits for that.
      */
-    async scanStream(source, size, stage) {
+    async scanStream(source, size, stage, { isOptional = false } = {}) {
         const stream = source;
         const unread = (verdict) => ({
             verdict: this.noted(stage, verdict),
@@ -338,6 +341,8 @@ export class Scanner {
         if (!(await this.acquire(stage === "store" ? this.maxWaiting : Infinity)))
             return unread({ status: "error", reason: "busy" });
         try {
+            if (isOptional && this.matcher.mayAsk?.() === false)
+                return unread({ status: "error", reason: "matcher_unavailable" });
             const file = await readAll(stream, this.maxBytes, this.readTimeoutMs);
             return {
                 verdict: await this.check(file, stage),
