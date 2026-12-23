@@ -1042,14 +1042,29 @@ test("a person records the reference of an item whose record cannot be opened, a
   assert.deepEqual((await d.quarantine.references("admin:1")).map((r) => [r.id, r.reference]), [[d.damaged, "NCA-7"]]);
   assert.equal(d.client.objects.get(`items/${d.damaged}/record`), record);
 
-  // With the right key the record opens again, and the report still counts.
-  for (const [name, bytes] of [...d.client.objects])
-    if (name === `items/${d.damaged}/by-hand`)
-      d.client.objects.set(name, seal(Buffer.alloc(32, 9), name, unseal(KEY, name, bytes)));
+  // It is recorded once.
+  await assert.rejects(
+    d.quietly(() => d.quarantine.recordReport(d.damaged, { ...report, reference: "NCA-8" }, "admin:1")),
+    /recorded for it already \(NCA-7\)/,
+  );
+  assert.equal((await d.item(d.damaged)).report.reference, "NCA-7");
+});
+
+test("with its own key a record that was settled with another key opens again, and is not sent a second time", async () => {
+  const d = await withDamaged();
+  await d.quietly(() => d.quarantine.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));
+  const items = await d.quietly(() => d.wrongKey.list("admin:1"));
+  const item = items.find((i) => i.id === d.damaged);
+  assert.deepEqual([item.unreadable, item.detection.category], [undefined, "csam"]);
+  assert.match(item.report.reference, /^unknown/);
+  assert.equal(d.wrongKey.autoReportBlocker(item, items), "already reported");
+  await d.quietly(() => assert.rejects(d.wrongKey.submitToNca(d.damaged, "admin:1", NCA), /Already reported \(unknown/));
+  await assert.rejects(d.quietly(() => d.wrongKey.deleteUnreported(d.damaged, "x", "admin:1")), /one year/);
+
+  // Whoever knows the reference can still give it, now that the record opens.
+  await d.quietly(() => d.wrongKey.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));
   const again = await d.quietly(() => d.wrongKey.list("admin:1"));
-  const opened = again.find((i) => i.id === d.damaged);
-  assert.deepEqual([opened.unreadable, opened.report.reference, opened.detection.category], [undefined, "NCA-7", "csam"]);
-  await d.quietly(() => assert.rejects(d.wrongKey.submitToNca(d.damaged, "admin:1", NCA), /Already reported \(NCA-7\)/));
+  assert.equal(again.find((i) => i.id === d.damaged).report.reference, "NCA-7");
 });
 
 test("a person deletes an item whose record cannot be opened, with a reason; a reported one after its year", async () => {
@@ -1063,6 +1078,7 @@ test("a person deletes an item whose record cannot be opened, with a reason; a r
   d.clock.t += 366 * DAY;
   const swept = await d.quietly(() => d.quarantine.sweep());
   assert.equal(swept.failed, 1, "the sweep keeps what it cannot read");
+  await d.quarantine.put({ detection: detection({ attachment_id: "8" }), content: Buffer.from("new"), subject: {} });
   await remove("its year is over");
   assert.ok(![...d.client.objects.keys()].some((name) => name.startsWith(`items/${d.damaged}/`)));
 
@@ -1088,16 +1104,79 @@ test("a damaged item that was reported is not deleted as unreported, nor one on 
   await assert.rejects(remove(), /legal hold/);
 });
 
-test("nothing is settled by hand with a key that opens no record", async () => {
+test("an item is not deleted by hand when a wrong key is the likely cause, but its reference can be recorded", async () => {
+  const cases = {
+    "the service has the wrong key": async (d) =>
+      new Quarantine({ client: d.client, bucket: "quarantine", key: Buffer.alloc(32, 1), now: () => new Date(d.clock.t) }),
+    "the wrong key, and an item of its own": async (d) => {
+      const put = { detection: detection({ attachment_id: "8" }), content: Buffer.from("own"), subject: {} };
+      await d.quietly(() => d.wrongKey.put(put));
+      return d.quarantine;
+    },
+    "only one item": async (d) => {
+      await d.quarantine.deleteUnreported(d.old, "x", "admin:1");
+      return d.quarantine;
+    },
+  };
+  for (const [name, set] of Object.entries(cases)) {
+    const d = await withDamaged();
+    const service = await d.quietly(() => set(d));
+    const items = () => [...d.client.objects.keys()].filter((key) => key.startsWith("items/")).sort();
+    const before = items();
+    await assert.rejects(
+      d.quietly(() => service.deleteUnreported(d.damaged, "x", "admin:1")),
+      /likely cause is a wrong QUARANTINE_KEY/,
+      name,
+    );
+    assert.deepEqual(items(), before, name);
+    const { report } = await d.quietly(() =>
+      service.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"),
+    );
+    assert.equal(report.reference, "NCA-7", name);
+  }
+});
+
+test("an item on legal hold is not deleted when its record is damaged, however the hold was kept", async () => {
+  const beside = (d) => `items/${d.damaged}/hold`;
+  const set = async (d) => {
+    await d.wrongKey.setHold(d.damaged, "case 7", "admin:123456789012345678");
+    assert.ok(d.client.objects.has(beside(d)));
+  };
+  const remove = (d) => d.quietly(() => d.quarantine.deleteUnreported(d.damaged, "x", "admin:1"));
+
+  const today = await withDamaged();
+  await set(today);
+  assert.match((await today.item(today.damaged)).hold.reason, /^unknown/);
+  await assert.rejects(remove(today), /legal hold/);
+
+  // Set before holds were kept beside the record: only the access log knows.
+  const old = await withDamaged();
+  await set(old);
+  old.client.objects.delete(beside(old));
+  old.clock.t += 40 * DAY;
+  await old.quarantine.setHold(old.old, "another item", "admin:1");
+  await old.quarantine.setHold(old.old, null, "admin:1");
+  await assert.rejects(remove(old), /access log says that this item is on legal hold/);
+  await old.quietly(() => old.quarantine.setHold(old.damaged, null, "admin:1"));
+  await remove(old);
+  assert.ok(!old.client.objects.has(`items/${old.damaged}/record`));
+});
+
+test("a hold is in effect while either write of it stands, and gone when it is lifted", async () => {
   const d = await withDamaged();
-  const lost = new Quarantine({ client: d.client, bucket: "quarantine", key: Buffer.alloc(32, 1), now: () => new Date(d.clock.t) });
-  const before = [...d.client.objects.keys()].sort();
-  for (const work of [
-    () => lost.deleteUnreported(d.old, "x", "admin:1"),
-    () => lost.recordReport(d.old, { reference: "N", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"),
-  ])
-    await d.quietly(() => assert.rejects(work(), /Correct the key first/));
-  assert.deepEqual([...d.client.objects.keys()].sort(), before);
+  const rule = refusing(d.client);
+  rule.refused = (name) => name.endsWith("/record");
+  await assert.rejects(d.quarantine.setHold(d.old, "case 7", "admin:1"));
+  assert.equal((await d.item(d.old)).hold.reason, "case 7");
+  rule.refused = () => false;
+  await d.quarantine.setHold(d.old, "case 7", "admin:1");
+  d.clock.t += 800 * DAY;
+  await d.quietly(() => d.quarantine.sweep());
+  assert.ok(d.client.objects.has(`items/${d.old}/record`));
+  await d.quarantine.setHold(d.old, null, "admin:1");
+  assert.equal((await d.item(d.old)).hold, undefined);
+  await d.quietly(() => d.quarantine.sweep());
+  assert.ok(![...d.client.objects.keys()].some((name) => name.startsWith(`items/${d.old}/`)));
 });
 
 test("an item whose file alone is left and damaged can have its reference recorded", async () => {
@@ -1342,6 +1421,44 @@ test("NCA: while the file is damaged, further matches still go in a supplementar
     assert.deepEqual(report.files.map((f) => f.name.replace(/^other-match-1-.*/, "other")), ["quark-report.json", "other"]);
     assert.match(JSON.stringify(report.payload), /The reported file is NOT attached: the stored file could not be opened/);
     assert.equal((await r.quarantine.list("admin:1")).find((i) => i.id === other).included_in.item, r.id);
+  }
+});
+
+test("NCA: a match that went with a report is not sent again when the mark on it could not be written", async () => {
+  for (const how of ["report", "supplementary", "unknown"]) {
+    const r = await reportable();
+    const match = () =>
+      r.quarantine.put({ detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }), content: Buffer.from("another"), subject: {} });
+    if (how === "supplementary") await r.quarantine.submitToNca(r.id, "admin:1", r.config);
+    const other = await match();
+    // A second report about the same uploader could take it along, too.
+    const second = await r.quarantine.put({ detection: detection({ attachment_id: "7" }), content: Buffer.from("second"), subject: {} });
+    const rule = refusing(r.client);
+    rule.refused = (name) => name === `items/${other}/record`;
+    if (how === "unknown") r.during(async () => (rule.refused = () => true));
+    const send = how === "supplementary" ? "submitSupplementary" : "submitToNca";
+    await errorsOf(() => r.quarantine[send](r.id, "system:auto-report", r.config).catch(() => {}));
+    r.during(async () => {});
+    if (how !== "unknown") {
+      const items = await r.quarantine.list("admin:1").catch(() => []);
+      assert.equal(items.find((i) => i.id === other).included_in.item, r.id, how);
+    }
+    rule.refused = () => false;
+    let items;
+    await errorsOf(async () => (items = await r.quarantine.list("admin:1")));
+    const related = (id) => r.quarantine.relatedMatches(items.find((i) => i.id === id), items).map((i) => i.id);
+    assert.deepEqual(related(second), [], how);
+    if (how === "unknown") {
+      await assert.rejects(r.quarantine.deleteUnreported(other, "not CSEA", "system:safety-auto"), /may have gone to the NCA/);
+      // A person found the report on the portal: the match went with it.
+      await r.quarantine.recordReport(r.id, { reference: "NCA-1", reportedAt: "2026-11-05T09:59:00Z" }, "admin:1");
+      items = await r.quarantine.list("admin:1");
+    }
+    assert.deepEqual(related(r.id), [], how);
+    await assert.rejects(r.quarantine.deleteUnreported(other, "not CSEA", "system:safety-auto"), /Sent to the NCA with NCA-1/);
+    const name = `items/${other}/record`;
+    const written = JSON.parse(unseal(KEY, name, r.client.objects.get(name)).toString("utf8"));
+    assert.equal(written.included_in.item, r.id, "the mark is written later");
   }
 });
 

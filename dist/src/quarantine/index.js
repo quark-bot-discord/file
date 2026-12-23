@@ -36,6 +36,8 @@
  *   items/<id>/by-hand    sealed JSON: the reference a person recorded for an
  *                         item whose record cannot be opened. The record stays
  *                         as it is: with the right key it opens again
+ *   items/<id>/hold       sealed JSON: the legal hold, also in the record. Here
+ *                         it counts when the record cannot be opened
  *   references/<id>       sealed JSON: QuarantineReference
  *   settings/nca-api-key  sealed JSON: NcaApiKeyRecord, the NCA API key
  *                         entered on the admin page (it lasts six months)
@@ -90,14 +92,62 @@ export class QuarantineNotFound extends Error {
 }
 /** The object is there and was read, but it cannot be opened or parsed. */
 export class QuarantineUnreadable extends Error {
+    constructor(message, 
+    /** When the object was written, if the store said so. */
+    written) {
+        super(message);
+        this.written = written;
+    }
 }
 const ITEM_ID = /^([a-z0-9]+)-[0-9a-f]{12}$/;
 const CHECK_PORTAL = 'Check "Previously submitted reports" on the portal: if it is there, record its reference; if not, use Report to the NCA now';
+/** `admin:` and a Discord id, or `system:` and a name. */
+const LONGEST_ACTOR = 64;
 const NO_RECORD = "its record was never written";
+/** The reference of a report that is known to be there, and no more. */
+export const UNKNOWN_REFERENCE = "unknown (recorded with another key)";
+/** The report that a kept reference is about. */
+const reportOf = (kept) => kept && {
+    reference: kept.reference,
+    reported_at: kept.reported_at,
+    recorded_by: "system:reference",
+    recorded_at: kept.reported_at,
+};
+/** Which matches went with the reports of an item, as other information. */
+const sentWith = (record) => [
+    ...(record.report?.included ?? []).map((id) => ({
+        id,
+        reference: record.report.reference,
+        at: record.report.reported_at,
+    })),
+    ...(record.supplementary ?? []).flatMap(({ included, reference, reported_at }) => (included ?? []).map((id) => ({ id, reference, at: reported_at }))),
+];
 /** An item with the report a person recorded beside its record. */
 const withReport = (record, report) => report && !record.report
     ? { ...record, report, expires_at: later(record.expires_at, addDays(report.reported_at, RETENTION_DAYS)) }
     : record;
+/** Every item's id, which parts are there, and the size of its file. */
+function partsOf(objects) {
+    const items = new Map();
+    for (const { name, size } of objects) {
+        const [, id, part] = name.split("/");
+        if (!ITEM_ID.test(id))
+            continue;
+        const item = items.get(id) ?? { hasRecord: false, isCovered: false, isByHand: false, isHeld: false };
+        if (part === "record")
+            item.hasRecord = true;
+        if (part === "content")
+            item.bytes = Math.max(0, size - SEAL_BYTES);
+        if (part === "covered-by")
+            item.isCovered = true;
+        if (part === "by-hand")
+            item.isByHand = true;
+        if (part === "hold")
+            item.isHeld = true;
+        items.set(id, item);
+    }
+    return items;
+}
 const attachmentOf = (item) => item.subject.attachment_id ?? item.detection.attachment_id;
 /**
  * Work on a report before anything of it is sent. A store that did not answer
@@ -205,6 +255,8 @@ const notFound = (error) => error?.name === "NoSuchKey" ||
     error?.$metadata?.httpStatusCode === 404;
 export class Quarantine {
     constructor({ client, bucket, key, now = () => new Date(), }) {
+        /** Records whose own mark that they went with a report is missing. */
+        this.unmarked = new WeakSet();
         if (key.length !== 32)
             throw new Error("The quarantine key must be 32 bytes");
         this.client = client;
@@ -229,7 +281,7 @@ export class Quarantine {
                 return unseal(this.key, name, sealed);
             }
             catch (error) {
-                throw new QuarantineUnreadable(error.message);
+                throw new QuarantineUnreadable(error.message, res.LastModified);
             }
         }
         catch (error) {
@@ -295,8 +347,7 @@ export class Quarantine {
         const names = (await this.listNames("access/")).sort().reverse();
         const entries = [];
         for (const name of names.slice(0, limit)) {
-            const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: name }));
-            entries.push(JSON.parse((await bodyBytes(res.Body)).toString("utf8")));
+            entries.push(await this.readAccess(name));
         }
         await this.logAccess({ actor, action: "read", detail: "access log" });
         return entries;
@@ -413,17 +464,60 @@ export class Quarantine {
         });
         return id;
     }
-    async readRecord(id, hasByHand = true) {
+    async readRecord(id, known) {
         if (!ITEM_ID.test(id))
             throw new QuarantineNotFound(id);
-        const record = await this.getJson(`items/${id}/record`);
-        if (record) {
-            // It opens again, after a person recorded a report: not a second one.
-            if (record.report || !hasByHand)
-                return record;
-            const byHand = await this.getJson(`items/${id}/by-hand`);
-            return withReport(record, byHand?.report);
+        const parts = known ?? partsOf(await this.listObjects(`items/${id}/`)).get(id);
+        if (!parts)
+            throw new QuarantineNotFound(id);
+        return this.withBeside(await this.readRecordAlone(id), parts);
+    }
+    /** A record with what is kept beside it, where the record does not say so. */
+    async withBeside(record, parts) {
+        const { id } = record;
+        const reported = record.report || !parts.isByHand ? record : withReport(record, await this.reportBeside(id));
+        return reported.hold || !parts.isHeld ? reported : { ...reported, hold: await this.holdBeside(id) };
+    }
+    /**
+     * The report a person recorded beside the record. One that another key
+     * sealed is a report all the same: the item is not sent again.
+     */
+    async reportBeside(id) {
+        let written;
+        try {
+            return (await this.getJson(`items/${id}/by-hand`))?.report;
         }
+        catch (error) {
+            if (!(error instanceof QuarantineUnreadable))
+                throw error;
+            written = error.written;
+        }
+        const at = (written ?? this.now()).toISOString();
+        return (reportOf(await this.keptReference(id)) ?? {
+            reference: UNKNOWN_REFERENCE,
+            reported_at: at,
+            recorded_by: "unknown",
+            recorded_at: at,
+        });
+    }
+    async keptReference(id) {
+        const kept = await this.openable(id, "reference", () => this.getJson(`references/${id}`));
+        return kept?.value ?? undefined;
+    }
+    async holdBeside(id) {
+        try {
+            return (await this.getJson(`items/${id}/hold`))?.hold;
+        }
+        catch (error) {
+            if (!(error instanceof QuarantineUnreadable))
+                throw error;
+            return { reason: "unknown (set with another key)", set_by: "unknown", set_at: (error.written ?? this.now()).toISOString() };
+        }
+    }
+    async readRecordAlone(id) {
+        const record = await this.getJson(`items/${id}/record`);
+        if (record)
+            return record;
         const content = await this.openable(id, "content", () => this.getSealed(`items/${id}/content`));
         if (content && !content.value)
             throw new QuarantineNotFound(id);
@@ -439,49 +533,51 @@ export class Quarantine {
         };
     }
     /**
-     * What is known of an item whose record cannot be opened: what a person
-     * recorded for it, or the kept reference of its report.
+     * What is known of an item whose record cannot be opened: what is kept
+     * beside it, and the kept reference of its report.
      */
-    async unreadableRecord(id, unreadable, bytes) {
-        const blank = { ...blankRecord(id, bytes), unreadable };
-        const byHand = await this.openable(id, "by-hand", () => this.getJson(`items/${id}/by-hand`));
-        const kept = await this.openable(id, "reference", () => this.getJson(`references/${id}`));
-        const { reference, reported_at, hold } = kept?.value ?? {};
-        return withReport(hold ? { ...blank, hold } : blank, byHand?.value?.report ??
-            (reference && reported_at
-                ? { reference, reported_at, recorded_by: "system:reference", recorded_at: reported_at }
-                : undefined));
+    async unreadableRecord(id, unreadable, known) {
+        const parts = known ?? partsOf(await this.listObjects(`items/${id}/`)).get(id);
+        if (!parts)
+            throw new QuarantineNotFound(id);
+        const record = await this.withBeside({ ...blankRecord(id, parts.bytes), unreadable }, parts);
+        const kept = await this.keptReference(id);
+        return withReport({ ...record, hold: record.hold ?? kept?.hold }, reportOf(kept));
     }
     /**
-     * An item whose record cannot be opened, for a person who settles it by
-     * hand. Not when no other record opens either: then the key of this service
-     * is the wrong one, and what it wrote no other service could open.
+     * Whether an item was put on hold and not released since, by the access log.
+     * That log is not sealed. It is long, so only entries that have the size of
+     * one about a hold are read.
      */
-    async toSettle(id, unreadable) {
-        const others = (await this.allRecords()).filter((o) => o.id !== id && !o.incomplete);
-        if (others.length && others.every((o) => o.unreadable))
-            throw new Error("No record opens with the QUARANTINE_KEY of this service. Correct the key first: nothing was changed");
-        return this.unreadableRecord(id, unreadable);
-    }
-    /** Every item's id, which parts are there, and the size of its file. */
-    async items() {
-        const items = new Map();
-        for (const { name, size } of await this.listObjects("items/")) {
-            const [, id, part] = name.split("/");
-            if (!ITEM_ID.test(id))
-                continue;
-            const item = items.get(id) ?? { hasRecord: false, isCovered: false, isByHand: false };
-            if (part === "record")
-                item.hasRecord = true;
-            if (part === "content")
-                item.bytes = Math.max(0, size - SEAL_BYTES);
-            if (part === "covered-by")
-                item.isCovered = true;
-            if (part === "by-hand")
-                item.isByHand = true;
-            items.set(id, item);
+    async isHeldInLog(id) {
+        const time = this.now().toISOString();
+        const size = (detail) => JSON.stringify({ time, actor: "", action: "set_hold", id, detail }).length;
+        const months = [];
+        const month = timeOf(id);
+        month.setUTCDate(1);
+        for (; month <= this.now(); month.setUTCMonth(month.getUTCMonth() + 1))
+            months.push(month.toISOString().slice(0, 7).replace("-", "/"));
+        const objects = await Promise.all(months.map((m) => this.listObjects(`access/${m}/`)));
+        const names = objects
+            .flat()
+            .filter((o) => o.size >= size("set") && o.size <= size("lifted") + LONGEST_ACTOR)
+            .map((o) => o.name)
+            .sort()
+            .reverse();
+        for (let i = 0; i < names.length; i += 20) {
+            const entries = await Promise.all(names.slice(i, i + 20).map((name) => this.readAccess(name)));
+            const last = entries.find((entry) => entry.action === "set_hold" && entry.id === id);
+            if (last)
+                return last.detail !== "lifted";
         }
-        return items;
+        return false;
+    }
+    async readAccess(name) {
+        const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: name }));
+        return JSON.parse((await bodyBytes(res.Body)).toString("utf8"));
+    }
+    async items() {
+        return partsOf(await this.listObjects("items/"));
     }
     /**
      * Every record, newest first. In place of one that was never written (after
@@ -494,15 +590,15 @@ export class Quarantine {
         const latest = this.now().getTime() - RECORD_WAIT_MS;
         const items = [...(await this.items())].sort(([a], [b]) => (a < b ? 1 : -1));
         const records = [];
-        for (const [id, { hasRecord, bytes, isCovered, isByHand }] of items) {
-            if (!hasRecord) {
+        for (const [id, parts] of items) {
+            if (!parts.hasRecord) {
                 if (timeOf(id).getTime() < latest)
-                    records.push({ ...blankRecord(id, bytes), incomplete: NO_RECORD });
+                    records.push(await this.withBeside({ ...blankRecord(id, parts.bytes), incomplete: NO_RECORD }, parts));
                 continue;
             }
             try {
-                const record = await this.readRecord(id, isByHand);
-                if (isCovered)
+                const record = await this.readRecord(id, parts);
+                if (parts.isCovered)
                     record.nca = { ...record.nca, covered_by: await this.coverOf(id) };
                 records.push(record);
             }
@@ -513,9 +609,19 @@ export class Quarantine {
                     throw error;
                 const unreadable = error.message;
                 console.error(`[FILE SCAN] quarantine: the record of ${id} cannot be opened: ${unreadable}`);
-                records.push(await this.unreadableRecord(id, unreadable, bytes));
+                records.push(await this.unreadableRecord(id, unreadable, parts));
             }
         }
+        // Known from the report they went with, should the mark on them be missing.
+        const byId = new Map(records.map((record) => [record.id, record]));
+        for (const record of records)
+            for (const { id, reference, at } of sentWith(record)) {
+                const other = byId.get(id);
+                if (!other || other.included_in)
+                    continue;
+                other.included_in = { item: record.id, reference, at };
+                this.unmarked.add(other);
+            }
         return records;
     }
     /**
@@ -526,6 +632,7 @@ export class Quarantine {
     async list(actor) {
         const all = await this.allRecords();
         await this.noteCovered(all, actor);
+        await this.noteIncluded(all, actor);
         const records = all.map(
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
         ({ relevant_data, ...summary }) => summary);
@@ -633,21 +740,30 @@ export class Quarantine {
      * item expires at its usual time.
      */
     async setHold(id, reason, actor) {
-        const record = await this.readRecord(id);
         const clean = reason?.trim() ?? "";
         if (reason !== null && (!clean || clean.length > 500))
             throw new Error("The reason must be 1 to 500 characters");
-        record.hold = reason === null
+        const hold = reason === null
             ? undefined
             : { reason: clean, set_by: actor, set_at: this.now().toISOString() };
-        await this.writeRecord(record);
+        const record = await this.readRecord(id).catch((error) => {
+            if (!(error instanceof QuarantineUnreadable))
+                throw error;
+            return this.unreadableRecord(id, error.message);
+        });
+        record.hold = hold;
+        // Set beside the record first and released there last: between the two
+        // writes, and if one fails, the item is on hold.
+        if (hold)
+            await this.putSealed(`items/${id}/hold`, Buffer.from(JSON.stringify({ hold })));
+        if (!record.unreadable)
+            await this.writeRecord(record);
+        if (!hold)
+            await this.remove(`items/${id}/hold`);
         const refName = `references/${id}`;
-        const plain = await this.getSealed(refName);
-        if (plain) {
-            const kept = JSON.parse(plain.toString("utf8"));
-            kept.hold = record.hold;
-            await this.putSealed(refName, Buffer.from(JSON.stringify(kept)));
-        }
+        const kept = await this.keptReference(id);
+        if (kept)
+            await this.putSealed(refName, Buffer.from(JSON.stringify({ ...kept, hold: record.hold })));
         await this.logAccess({
             actor,
             action: "set_hold",
@@ -667,7 +783,9 @@ export class Quarantine {
      * csam (`csamTwin`): that one decides about the file.
      *
      * A person can delete an item whose record cannot be opened, also a reported
-     * one once its year is over (the sweep keeps what it cannot read).
+     * one once its year is over (the sweep keeps what it cannot read). Only when
+     * it is the one such item and others open: more than one, or none that
+     * opens, means a wrong key, and then what would be deleted is not damaged.
      */
     async deleteUnreported(id, reason, actor) {
         const bySystem = actor.startsWith("system:");
@@ -678,8 +796,15 @@ export class Quarantine {
         catch (error) {
             if (!(error instanceof QuarantineUnreadable) || bySystem)
                 throw error;
-            record = await this.toSettle(id, error.message);
+            record = await this.unreadableRecord(id, error.message);
+            if (!record.hold && (await this.isHeldInLog(id)))
+                throw new Error("The access log says that this item is on legal hold. It cannot be deleted");
         }
+        const all = await this.allRecords();
+        const others = all.filter((o) => o.id !== id);
+        if (record.unreadable &&
+            (others.some((o) => o.unreadable) || !others.some((o) => !o.unreadable && !o.incomplete)))
+            throw new Error("The likely cause is a wrong QUARANTINE_KEY in one service: with the right key the record opens again. An item that cannot be opened is deleted only when it is the one such item and another record opens");
         const names = await this.listNames(`items/${id}/`);
         if (record.unreadable && !record.report && names.includes(`items/${id}/submitted`))
             throw new Error("A report of this item was sent, and its record cannot be opened: record the reference first");
@@ -687,12 +812,14 @@ export class Quarantine {
             throw new Error("Reported items are kept for one year from the report and cannot be deleted");
         if (record.hold)
             throw new Error("This item is on legal hold. Lift the hold first");
-        if (record.included_in)
-            throw new Error(`Sent to the NCA with ${record.included_in.reference}: kept for one year from that report`);
         const clean = reason.trim();
         if (!clean || clean.length > 500)
             throw new Error("The reason must be 1 to 500 characters");
-        const all = await this.allRecords();
+        const sent = all.find((o) => o.id === id)?.included_in;
+        if (sent)
+            throw new Error(`Sent to the NCA with ${sent.reference}: kept for one year from that report`);
+        if (bySystem && all.some((o) => o.nca?.sending_included?.includes(id)))
+            throw new Error("It may have gone to the NCA with a report whose end is not known: it is kept until that is settled");
         const twin = this.csamTwin(record, all);
         if (!twin && bySystem && (await this.unknownTwins(record, all)).length)
             throw new Error("An item cannot be read, and it may be this file: nothing is deleted automatically until that is settled");
@@ -938,6 +1065,15 @@ export class Quarantine {
             }
         }
     }
+    /** Marks a match that went with a report, when that failed at the time. */
+    async noteIncluded(records, actor) {
+        for (const record of records) {
+            if (!this.unmarked.has(record) || record.unreadable)
+                continue;
+            const { item, reference, at } = record.included_in;
+            await this.markIncluded([record], item, reference, at, actor);
+        }
+    }
     async coverOf(id) {
         try {
             return (await this.getJson(`items/${id}/covered-by`))?.id;
@@ -1014,6 +1150,8 @@ export class Quarantine {
      * the reported file itself, kept earlier in the other category.
      */
     relatedMatches(record, all) {
+        // May be with the NCA already, in another report whose end is not known.
+        const maybeSent = new Set(all.flatMap((o) => (o.id === record.id ? [] : (o.nca?.sending_included ?? []))));
         if (record.intake || record.unreadable || record.detection.category !== "csam")
             return [];
         const who = record.subject.user_id ?? record.detection.user_id;
@@ -1024,6 +1162,7 @@ export class Quarantine {
             !o.intake &&
             !o.report &&
             !o.included_in &&
+            !maybeSent.has(o.id) &&
             (!attachmentOf(o) || attachmentOf(o) !== attachmentOf(record)) &&
             o.content.stored &&
             o.detection.category === "harmful-abusive-material" &&
@@ -1145,11 +1284,12 @@ export class Quarantine {
      * this process end, or the store fail, before the result is written, the
      * next round knows that the NCA may have it.
      */
-    startSending(id, at) {
+    startSending(id, at, included) {
         return this.editNca(id, (nca) => {
             this.refuseWhileSending(nca.sending_since);
             return {
                 ...nca,
+                sending_included: included.length ? included.map((o) => o.id) : undefined,
                 attempts: (nca.attempts ?? 0) + 1,
                 last_attempt_at: at,
                 sending_since: at,
@@ -1170,6 +1310,7 @@ export class Quarantine {
                 last_attempt_at: at,
                 // Only its own mark: another process may be sending the item.
                 sending_since: nca.sending_since === at ? undefined : nca.sending_since,
+                sending_included: kind === "uncertain" || nca.sending_since !== at ? nca.sending_included : undefined,
                 error: {
                     message,
                     permanent: kind !== "retry",
@@ -1256,7 +1397,7 @@ export class Quarantine {
             built = await beforeSending(async () => {
                 const others = this.relatedMatches(record, await this.allRecords());
                 const ready = await this.build(id, record, config, app, { withoutFile: withoutFile?.trim(), others });
-                await this.startSending(id, at);
+                await this.startSending(id, at, ready.included);
                 return ready;
             });
             result = await submitReferral(config, built.payload, built.files);
@@ -1347,7 +1488,7 @@ export class Quarantine {
             }));
             if (!built.files.some((f) => f.name !== "quark-report.json"))
                 throw new NcaLocalError("there is no stored file to send");
-            await beforeSending(() => this.startSending(id, at));
+            await beforeSending(() => this.startSending(id, at, built.included));
             result = await submitReferral(config, built.payload, built.files);
         }
         catch (error) {
@@ -1357,10 +1498,16 @@ export class Quarantine {
         const reference = result.referralFriendlyID;
         const fresh = await this.recordSent({ id, reference, actor, at }, async () => {
             const fresh = await this.readRecord(id);
-            fresh.nca = { ...fresh.nca, error: undefined, sending_since: undefined };
+            fresh.nca = { ...fresh.nca, error: undefined, sending_since: undefined, sending_included: undefined };
             fresh.supplementary = [
                 ...(fresh.supplementary ?? []),
-                { reference: result.referralFriendlyID, reported_at: at, reason: why, referral_id: result.referralID },
+                {
+                    reference: result.referralFriendlyID,
+                    reported_at: at,
+                    reason: why,
+                    referral_id: result.referralID,
+                    ...(built.included.length ? { included: built.included.map((o) => o.id) } : {}),
+                },
             ];
             if (fresh.report && !withoutFile) {
                 delete fresh.report.media_missing;
@@ -1368,7 +1515,7 @@ export class Quarantine {
             }
             fresh.expires_at = later(fresh.expires_at, addDays(at, RETENTION_DAYS));
             await this.writeRecord(fresh);
-            const kept = (await this.openable(id, "reference", () => this.getJson(`references/${id}`)))?.value;
+            const kept = await this.keptReference(id);
             if (kept) {
                 kept.supplementary = [...(kept.supplementary ?? []), result.referralFriendlyID];
                 kept.expires_at = later(kept.expires_at, addDays(at, REFERENCE_RETENTION_DAYS));
@@ -1388,10 +1535,12 @@ export class Quarantine {
     }
     /**
      * Keeps a report for an item whose record cannot be opened: beside the
-     * record, which is not touched.
+     * record, which is not touched. Once: a second one would hide the first.
      */
     async recordBeside(record, report, actor) {
         const { id } = record;
+        if (record.report)
+            throw new Error(`A reference is recorded for it already (${record.report.reference}). It is not replaced while the record cannot be opened`);
         await this.putSealed(`items/${id}/by-hand`, Buffer.from(JSON.stringify({ report })));
         const kept = await this.openable(id, "reference", () => this.getJson(`references/${id}`));
         // One that is there and cannot be opened stays as it is, too.
@@ -1414,7 +1563,7 @@ export class Quarantine {
             id,
             detail: `${report.reference} (its record cannot be opened)`,
         });
-        return withReport({ ...record, report: undefined }, report);
+        return withReport(record, report);
     }
     /**
      * Record the NCA's reference for a submitted report. The item is then kept
@@ -1443,11 +1592,12 @@ export class Quarantine {
         catch (error) {
             if (!(error instanceof QuarantineUnreadable) || actor.startsWith("system:"))
                 throw error;
-            return this.recordBeside(await this.toSettle(id, error.message), report, actor);
+            return this.recordBeside(await this.unreadableRecord(id, error.message), report, actor);
         }
-        record.report = report;
+        const included = record.nca?.sending_included;
+        record.report = included ? { ...report, included } : report;
         if (record.nca)
-            record.nca = { ...record.nca, error: undefined, sending_since: undefined };
+            record.nca = { ...record.nca, error: undefined, sending_since: undefined, sending_included: undefined };
         record.expires_at = later(record.expires_at, addDays(reportedIso, RETENTION_DAYS));
         const kept = {
             id,
@@ -1537,11 +1687,11 @@ export class Quarantine {
                 throw new QuarantineNotFound(name);
             return value;
         };
-        for (const [id, { hasRecord }] of await this.items())
+        for (const [id, parts] of await this.items())
             await one(`items/${id}`, async () => {
-                const record = hasRecord
-                    ? await this.readRecord(id)
-                    : { expires_at: addDays(timeOf(id).toISOString(), RETENTION_DAYS) };
+                const record = parts.hasRecord
+                    ? await this.readRecord(id, parts)
+                    : await this.withBeside(blankRecord(id), parts);
                 if (record.hold || !hasPassed(record.expires_at, now))
                     return;
                 // The record last, so an interrupted sweep is finished next time.

@@ -91,6 +91,8 @@ export interface QuarantineRecord {
             set_by: string;
             set_at: string;
         };
+        /** The other matches of the uploader that went with it. */
+        included?: string[];
     };
     /**
      * Sent to the NCA as other relevant information (reg. 6(4)(d)) with the
@@ -119,6 +121,8 @@ export interface QuarantineRecord {
         reported_at: string;
         reason: string;
         referral_id?: string;
+        /** The other matches of the uploader that went with it. */
+        included?: string[];
     }>;
     /** How it came to Quark when not from the image check. */
     intake?: Intake;
@@ -151,6 +155,8 @@ export interface QuarantineRecord {
          * there: how the sending ended is not known, so the NCA may have it.
          */
         sending_since?: string;
+        /** The other matches in the report that is being sent, or may have been. */
+        sending_included?: string[];
         /**
          * The last failure. `permanent`: not tried again automatically, because
          * the NCA refused it or because it may have been received (`uncertain`).
@@ -306,7 +312,14 @@ export declare class QuarantineNotFound extends Error {
 }
 /** The object is there and was read, but it cannot be opened or parsed. */
 export declare class QuarantineUnreadable extends Error {
+    /** When the object was written, if the store said so. */
+    readonly written?: Date | undefined;
+    constructor(message: string, 
+    /** When the object was written, if the store said so. */
+    written?: Date | undefined);
 }
+/** The reference of a report that is known to be there, and no more. */
+export declare const UNKNOWN_REFERENCE = "unknown (recorded with another key)";
 /** Seal bytes under the key, bound to the object name. */
 export declare function seal(key: Buffer, name: string, plain: Buffer): Buffer;
 /** Open what `seal` made. Throws if the key, the name or a byte is wrong. */
@@ -362,18 +375,30 @@ export declare class Quarantine {
      */
     put(input: PutInput): Promise<string>;
     private readRecord;
+    /** A record with what is kept beside it, where the record does not say so. */
+    private withBeside;
     /**
-     * What is known of an item whose record cannot be opened: what a person
-     * recorded for it, or the kept reference of its report.
+     * The report a person recorded beside the record. One that another key
+     * sealed is a report all the same: the item is not sent again.
+     */
+    private reportBeside;
+    private keptReference;
+    private holdBeside;
+    private readRecordAlone;
+    /**
+     * What is known of an item whose record cannot be opened: what is kept
+     * beside it, and the kept reference of its report.
      */
     private unreadableRecord;
     /**
-     * An item whose record cannot be opened, for a person who settles it by
-     * hand. Not when no other record opens either: then the key of this service
-     * is the wrong one, and what it wrote no other service could open.
+     * Whether an item was put on hold and not released since, by the access log.
+     * That log is not sealed. It is long, so only entries that have the size of
+     * one about a hold are read.
      */
-    private toSettle;
-    /** Every item's id, which parts are there, and the size of its file. */
+    private isHeldInLog;
+    private readAccess;
+    /** Records whose own mark that they went with a report is missing. */
+    private unmarked;
     private items;
     /**
      * Every record, newest first. In place of one that was never written (after
@@ -427,7 +452,9 @@ export declare class Quarantine {
      * csam (`csamTwin`): that one decides about the file.
      *
      * A person can delete an item whose record cannot be opened, also a reported
-     * one once its year is over (the sweep keeps what it cannot read).
+     * one once its year is over (the sweep keeps what it cannot read). Only when
+     * it is the one such item and others open: more than one, or none that
+     * opens, means a wrong key, and then what would be deleted is not damaged.
      */
     deleteUnreported(id: string, reason: string, actor: string): Promise<void>;
     /**
@@ -538,6 +565,8 @@ export declare class Quarantine {
                 set_by: string;
                 set_at: string;
             };
+            /** The other matches of the uploader that went with it. */
+            included?: string[];
         } | null;
     }>;
     /**
@@ -589,6 +618,8 @@ export declare class Quarantine {
      * item's record may be changed by somebody at this moment.
      */
     private noteCovered;
+    /** Marks a match that went with a report, when that failed at the time. */
+    private noteIncluded;
     private coverOf;
     /**
      * Report one item to the NCA through the API: the fields, a JSON document
@@ -684,7 +715,7 @@ export declare class Quarantine {
     }>;
     /**
      * Keeps a report for an item whose record cannot be opened: beside the
-     * record, which is not touched.
+     * record, which is not touched. Once: a second one would hide the first.
      */
     private recordBeside;
     /**
@@ -880,6 +911,8 @@ export declare function reportFieldsOf(item: QuarantineRecord | QuarantineItem, 
             set_by: string;
             set_at: string;
         };
+        /** The other matches of the uploader that went with it. */
+        included?: string[];
     } | null;
 };
 /**

@@ -149,12 +149,19 @@ others. The alert that names its id says where it was found.
 An item whose record cannot be opened is in `list()` too, as a blank with
 `unreadable` set to the reason (a store that does not answer is an error, as
 before). It may have been reported, or be on hold. The likely cause is one
-service with another `QUARANTINE_KEY`. A person settles it: `recordReport`
-keeps a reference beside the record, and `deleteUnreported` deletes the item,
-with a reason. Both are refused when no other record opens either, because then
-the key of this service is the wrong one. The damaged record itself is never
-written over, so it opens again with the right key. The sweep keeps such an
-item: once the year of its report is over, a person deletes it.
+service with another `QUARANTINE_KEY`: with the right key it opens again, so
+the damaged record is never written over. A person settles the item:
+
+- `recordReport` keeps a reference beside the record, once. For a service with
+  another key the reference is unknown, but the item counts as reported.
+- `deleteUnreported` deletes the item, with a reason, when it is the only one
+  that cannot be opened and another record opens. In any other case the key is
+  the likely cause, and what would be deleted is not damaged. It is refused for
+  a reported item until its year is over, and for one on legal hold. A hold is
+  kept beside the record (`items/<id>/hold`) as well as in it, and the access
+  log is asked for a hold from before that.
+
+The sweep keeps such an item: once its time is over, a person deletes it.
 Whoever keeps something elsewhere for each item (the website's register) must
 leave what it has for that id as it is: neither overwrite it with the blank nor
 take the item for deleted.
