@@ -65,6 +65,7 @@ export class AttachmentStore {
                     size: Number.isSafeInteger(size) && size > 0 ? size : null,
                     keyVersion: meta.kv === "2" ? 2 : 1,
                     withheld: meta.withheld || null,
+                    ...(meta.withheld && head.ContentLength > 0 ? { hasFile: true } : {}),
                 });
             }
             catch (error) {
@@ -80,7 +81,7 @@ export class AttachmentStore {
      * none of the sizes opens it (`tried` says which were tried).
      */
     async read(ref, sizes = []) {
-        const copies = (await this.find(ref)).filter((c) => !c.withheld);
+        const copies = (await this.find(ref)).filter((c) => !c.withheld || c.hasFile);
         const tried = [];
         for (const copy of copies) {
             const candidates = [...new Set([copy.size, ...sizes].filter((s) => !!s && s > 0))];

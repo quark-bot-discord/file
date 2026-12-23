@@ -52,6 +52,11 @@ export interface QuarantineRecord {
     /** The user's relevant data from the two weeks before, as the app held it. */
     relevant_data?: unknown;
     relevant_data_error?: string;
+    /**
+     * Set when that data was not ready: it follows as the part `at-match`, and
+     * the item is not reported automatically before this time.
+     */
+    relevant_data_until?: string;
     /** When `sweep` deletes the item, unless it is on hold. */
     expires_at: string;
     priority?: {
@@ -117,6 +122,20 @@ export interface QuarantineRecord {
     }>;
     /** How it came to Quark when not from the image check. */
     intake?: Intake;
+    /**
+     * Set when the item's own record was never written (the process ended, or
+     * the store went away, after the file and before the record) and this one
+     * stands in for it: what it says about the match and the person is empty.
+     * The alert and the log line that name the item's id say where it was.
+     */
+    incomplete?: string;
+    /**
+     * Only in a list: the item has a record, but it cannot be opened (the
+     * reason). Everything else here but the id, its time and `content.bytes` is
+     * a blank. The item may be reported or on hold: nothing may be concluded, or
+     * written elsewhere, from what is missing.
+     */
+    unreadable?: string;
     /** Automatic reporting to the NCA (`autoReportBlocker`). */
     nca?: {
         /** Set by an admin: do not report automatically, and why. */
@@ -187,7 +206,7 @@ export interface AccessEntry {
     time: string;
     /** `admin:<discord id>`, or `system:<what>` for the apps themselves. */
     actor: string;
-    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "write_register" | "expire_register";
+    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
     id?: string;
     detail?: string;
 }
@@ -260,13 +279,23 @@ export interface PutInput {
     subject: QuarantineSubject;
     relevantData?: unknown;
     relevantDataError?: string;
+    /** The relevant data follows (`addRelevantData`, part `at-match`) in this time. */
+    relevantDataWaitMs?: number;
     intake?: Intake;
+    /**
+     * From `newId`, so that the item can be named before it is written, and a
+     * second try completes the first in place of leaving two.
+     */
+    id?: string;
 }
 /** The part of an S3 client this needs; tests pass a map. */
 export interface ObjectClient {
     send(command: unknown): Promise<any>;
 }
 export declare class QuarantineNotFound extends Error {
+}
+/** The object is there and was read, but it cannot be opened or parsed. */
+export declare class QuarantineUnreadable extends Error {
 }
 /** Seal bytes under the key, bound to the object name. */
 export declare function seal(key: Buffer, name: string, plain: Buffer): Buffer;
@@ -288,10 +317,18 @@ export declare class Quarantine {
     });
     private putSealed;
     private getSealed;
+    private getJson;
     private remove;
     private listNames;
+    private listObjects;
     /** Append to the access log. A failure here fails the access. */
     logAccess(entry: Omit<AccessEntry, "time">): Promise<void>;
+    /**
+     * Append to the access log after a change that has been made. A failure must
+     * not make the caller believe that the change was not: it goes to the
+     * ordinary log, which then has the entry's place.
+     */
+    private logDone;
     /** The access log, newest first, up to `limit` entries. */
     accessLog(actor: string, limit?: number): Promise<AccessEntry[]>;
     /**
@@ -307,11 +344,29 @@ export declare class Quarantine {
      * once. False if the key changed since `setAt` or it was already sent.
      */
     markNcaKeyReminder(setAt: string, days: number): Promise<boolean>;
-    /** Keep a matched file and its data. Resolves with the item's id. */
+    /** The id for an item that is about to be put. */
+    newId(): string;
+    /**
+     * Keep a matched file and its data. Resolves with the item's id once the
+     * file and its record are written.
+     */
     put(input: PutInput): Promise<string>;
     private readRecord;
-    private recordIds;
-    /** Every item, newest first, without the relevant data or the file. */
+    /** Every item's id, whether its record is there, and the size of its file. */
+    private items;
+    /**
+     * Every record, newest first. In place of one that was never written (after
+     * a day: it may still come) or cannot be opened there is a blank that says
+     * so, without reading the file. A store that does not answer is an error: an
+     * item that is only missing from this list must not change what is done
+     * with the others.
+     */
+    private allRecords;
+    /**
+     * Every item, newest first, without the relevant data or the file. One whose
+     * record was never written is there with `incomplete` set, one whose record
+     * cannot be opened with `unreadable` set.
+     */
     list(actor: string): Promise<QuarantineSummary[]>;
     /** One item's record, with its relevant data and the report as submitted. Not the file. */
     get(id: string, actor: string): Promise<QuarantineItem>;
@@ -416,7 +471,9 @@ export declare class Quarantine {
         "7_relevant_data_two_weeks": {
             at_match: {} | null;
             at_match_error: string | null;
-            added_since: Record<string, unknown>;
+            added_since: {
+                [x: string]: unknown;
+            };
         };
         "8_previous_reports": {
             relates_to_previous_report: boolean;
@@ -475,6 +532,14 @@ export declare class Quarantine {
      */
     autoReportBlocker(record: QuarantineSummary, others?: QuarantineSummary[]): string | null;
     /**
+     * The item whose report covers this one: the earliest of the same
+     * attachment. One that is itself not reported covers nothing. One whose
+     * record cannot be opened any more covers what it was seen to cover before.
+     */
+    private coveredBy;
+    /** Writes on each item which other one covers it, when that is first seen. */
+    private noteCovered;
+    /**
      * Report one item to the NCA through the API: the fields, a JSON document
      * with everything else held, and the file itself, sent from here. The
      * reference is then recorded as for any report. Throws; the failure is kept
@@ -488,13 +553,12 @@ export declare class Quarantine {
      * report is then not sent, rather than sent without its file.
      */
     private mediaFor;
-    /** Every record, without logging a list (internal use). */
-    private allRecords;
     /**
      * The same uploader's other matches to attach to a `csam` report as other
      * relevant information (reg. 6(4)(d)): unreported `harmful-abusive-material`
      * matches with a stored file, not already sent with a report. Only for a
-     * match found by the image check (not a report recorded by hand).
+     * match found by the image check (not a report recorded by hand), and not
+     * the reported file itself, kept earlier in the other category.
      */
     relatedMatches(record: QuarantineSummary, all: QuarantineSummary[]): QuarantineSummary[];
     /** The files for one report, the payload adjusted to list them, and lines to add. */
@@ -554,12 +618,15 @@ export declare class Quarantine {
     /**
      * Delete what has passed its time: items a year after detection (or after
      * the report, if later), references five years after the report, and access
-     * log entries five years old. Run daily by the bots. Each deletion is logged.
+     * log entries five years old. Run daily by the bots. Each deletion is
+     * logged. What cannot be read is kept, since it may be on hold or reported,
+     * logged as an error and counted in `failed`; the others are still swept.
      */
     sweep(actor?: string): Promise<{
         items: number;
         references: number;
         accessEntries: number;
+        failed: number;
     }>;
 }
 /** What an app adds to the report that the quarantine does not hold. */
@@ -687,7 +754,9 @@ export declare function reportFieldsOf(item: QuarantineRecord | QuarantineItem, 
     "7_relevant_data_two_weeks": {
         at_match: {} | null;
         at_match_error: string | null;
-        added_since: Record<string, unknown>;
+        added_since: {
+            [x: string]: unknown;
+        };
     };
     "8_previous_reports": {
         relates_to_previous_report: boolean;

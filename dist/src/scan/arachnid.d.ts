@@ -9,6 +9,8 @@ import type { Match, Matcher } from "./scanner.js";
 export declare class ArachnidShieldMatcher implements Matcher {
     name: string;
     private url;
+    /** Why nothing is sent to that address, if so: every lookup fails with it. */
+    private refused?;
     private authorization;
     private timeoutMs;
     private batchWindowMs;

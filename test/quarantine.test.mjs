@@ -52,7 +52,7 @@ function memoryBucket() {
         return {
           Contents: [...objects.keys()]
             .filter((key) => key.startsWith(input.Prefix))
-            .map((Key) => ({ Key })),
+            .map((Key) => ({ Key, Size: objects.get(Key).length })),
           IsTruncated: false,
         };
       }
@@ -746,6 +746,333 @@ test("the object store for log avatars puts, gets and deletes, and is off when n
   assert.equal(await store.delete("log-avatars/1/abc.png"), true);
   assert.equal(await store.get("log-avatars/1/abc.png"), null);
   assert.equal(await store.delete("log-avatars/1/abc.png"), false);
+});
+
+// ---------------------------------------------------------------- writes that fail
+
+/** Runs `work` with console.error collected. */
+async function errorsOf(work) {
+  const lines = [];
+  const { error } = console;
+  console.error = (...parts) => lines.push(parts.join(" "));
+  try {
+    await work();
+  } finally {
+    console.error = error;
+  }
+  return lines;
+}
+
+/** Makes the writes whose name `refused` accepts fail, until it is changed. */
+function refusing(client) {
+  const rule = { refused: () => false };
+  const { send } = client;
+  client.send = async (command) => {
+    if (command.constructor.name === "PutObjectCommand" && rule.refused(command.input.Key))
+      throw new Error("the bucket is away");
+    return send(command);
+  };
+  return rule;
+}
+
+test("a file whose record was never written is listed after a day, held, and deleted after a year", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const rule = refusing(client);
+  rule.refused = (name) => name.endsWith("/record");
+  const input = { detection: detection(), content: Buffer.from("file"), subject: {} };
+  await assert.rejects(quarantine.put(input), /away/);
+  await assert.rejects(quarantine.put(input), /away/);
+  rule.refused = () => false;
+  assert.deepEqual(await quarantine.list("admin:1"), [], "its record may still come");
+
+  clock.t += DAY + 1;
+  const items = await quarantine.list("admin:1");
+  assert.equal(items.length, 2);
+  const [item, other] = items;
+  assert.match(item.incomplete, /never written/);
+  assert.equal(item.detected_at, "2026-11-05T10:00:00.000Z");
+  assert.equal(item.content.bytes, 4);
+  assert.match(quarantine.autoReportBlocker(item), /by hand/);
+  await assert.rejects(quarantine.submitToNca(item.id, "admin:1", NCA), /Cannot be reported from here/);
+  const fields = await quarantine.reportFields(item.id, "admin:1");
+  assert.match(fields["6_when_and_where"].where, /^Not known/);
+  assert.match(fields["5_how_detected"].method, /^Not known/);
+  assert.match(fields["4_content"].description, /^Not known/);
+  await quarantine.setHold(other.id, "case 1", "admin:1");
+
+  clock.t = Date.parse("2027-11-05T09:59:59Z");
+  assert.equal((await quarantine.sweep()).items, 0);
+  clock.t += 2000;
+  assert.deepEqual(await quarantine.sweep(), { items: 1, references: 0, accessEntries: 0, failed: 0 });
+  assert.ok(![...client.objects.keys()].some((name) => name.includes(item.id)));
+  assert.ok(client.objects.has(`items/${other.id}/content`));
+});
+
+test("what cannot be read is kept and does not stop the sweep of the rest", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const put = () => quarantine.put({ detection: detection(), content: Buffer.from("file"), subject: {} });
+  const ids = [await put(), await put(), await put()].sort();
+  const broken = `items/${ids[0]}/record`;
+  client.objects.set(broken, Buffer.from("not sealed"));
+  client.objects.set("references/0", Buffer.from("not sealed"));
+  client.objects.set("register/0", Buffer.from("not sealed"));
+  const undated = seal(KEY, "references/1", Buffer.from("{}"));
+  client.objects.set("references/1", undated);
+  clock.t += 366 * DAY;
+  let done;
+  const errors = await errorsOf(async () => (done = await quarantine.sweep()));
+  assert.deepEqual(done, { items: 2, references: 0, accessEntries: 0, failed: 4 });
+  assert.equal(client.objects.get("references/1"), undated);
+  assert.deepEqual(
+    [...client.objects.keys()].filter((name) => name.startsWith("items/")).sort(),
+    [`items/${ids[0]}/content`, broken],
+  );
+  assert.equal(errors.length, 4);
+  assert.ok(errors[0].includes(ids[0]));
+});
+
+test("when only the access log cannot be written, the file is in quarantine and the alert says so", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  refusing(client).refused = (name) => name.startsWith("access/");
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    sent.push(JSON.parse(init.body).content);
+    return new Response(null, { status: 204 });
+  };
+  try {
+    const scanner = new Scanner({
+      matcher: stubMatcher(),
+      quarantine,
+      alertWebhook: "https://discord.test/api/webhooks/1/x",
+    });
+    let id;
+    const errors = await errorsOf(async () => {
+      id = await scanner.report(detection(), { content: Buffer.from("x") });
+      assert.equal(await scanner.settled(), 0);
+    });
+    assert.ok(client.objects.has(`items/${id}/record`));
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].includes(id));
+    assert.ok(!sent[0].includes("NOT QUARANTINED"));
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], new RegExp(`write of ${id} is done, but its access log entry could not be written`));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("a second try of a write completes the item and never replaces a record that is there", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { quarantine } = storeAt(clock);
+  const id = quarantine.newId();
+  clock.t += 5 * 60 * 1000;
+  const input = { id, detection: detection(), content: Buffer.from("file"), subject: {} };
+  assert.equal(await quarantine.put(input), id);
+  assert.equal((await quarantine.get(id, "admin:1")).detected_at, "2026-11-05T10:00:00.000Z");
+  await quarantine.setPriority(id, "other", "admin:1");
+  assert.equal(await quarantine.put(input), id);
+  assert.equal((await quarantine.get(id, "admin:1")).priority.level, "other");
+  await assert.rejects(quarantine.put({ ...input, id: "../x" }), QuarantineNotFound);
+});
+
+test("the list does not read a file whose record is missing, and has a blank for a record it cannot read", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const put = (extra) =>
+    quarantine.put({ detection: detection(extra), content: Buffer.from("file"), subject: {} });
+  const whole = await put();
+  clock.t += 1000;
+  const torn = await put();
+  clock.t += 1000;
+  const bare = await put();
+  client.objects.set(`items/${torn}/record`, Buffer.from("not sealed"));
+  client.objects.delete(`items/${bare}/record`);
+  clock.t += 2 * DAY;
+  const read = [];
+  const { send } = client;
+  client.send = (command) => {
+    if (command.constructor.name === "GetObjectCommand") read.push(command.input.Key);
+    return send(command);
+  };
+  let items;
+  const errors = await errorsOf(async () => (items = await quarantine.list("admin:1")));
+  assert.deepEqual(items.map((i) => i.id), [bare, torn, whole]);
+  assert.match(items[0].incomplete, /never written/);
+  assert.match(items[1].unreadable, /Not a sealed/);
+  assert.deepEqual(items.map((i) => i.content.bytes), [4, 4, 4]);
+  assert.equal(items[1].detected_at, "2026-11-05T10:00:01.000Z");
+  assert.equal(items[2].unreadable ?? items[2].incomplete, undefined);
+  assert.ok(!read.some((name) => name.endsWith("/content")));
+  assert.equal(errors.length, 1);
+  assert.match(quarantine.autoReportBlocker(items[1], items), /cannot be read/);
+  // The others are still reported, also with a reference that cannot be read.
+  client.objects.set("references/0", Buffer.from("not sealed"));
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ referralID: "r", referralFriendlyID: "NCA-2", reportID: 1 }), { status: 200 });
+  await errorsOf(async () => {
+    const { record } = await quarantine.submitToNca(whole, "admin:1", { ...NCA, fetchImpl });
+    assert.equal(record.report.reference, "NCA-2");
+  });
+});
+
+test("a store that does not answer for one record stops the list, so that nothing is concluded from what is missing", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const put = () =>
+    quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
+  const [first, twin] = [await put(), await put()].sort();
+  const { send } = client;
+  let away = `items/${first}/record`;
+  client.send = async (command) => {
+    if (command.constructor.name === "GetObjectCommand" && command.input.Key === away)
+      throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    return send(command);
+  };
+  await assert.rejects(quarantine.list("system:auto-report"), /socket hang up/);
+  // A report that fails there was not sent: it is tried again.
+  const fetchImpl = async () => assert.fail("nothing is sent");
+  await assert.rejects(quarantine.submitToNca(twin, "system:auto-report", { ...NCA, fetchImpl }), /hang up/);
+  away = "";
+  const items = await quarantine.list("system:auto-report");
+  const { error } = items.find((i) => i.id === twin).nca;
+  assert.deepEqual([error.permanent, error.uncertain], [false, undefined]);
+  assert.equal(quarantine.autoReportBlocker(items.find((i) => i.id === twin), items), `same file as ${first}`);
+});
+
+test("an item that becomes unreadable still covers the other item of the same file", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const put = (attachment_id) =>
+    quarantine.put({ detection: detection({ attachment_id }), content: Buffer.from("file"), subject: {} });
+  const [first, twin] = [await put("5"), await put("5")].sort();
+  const other = await put("6");
+  await quarantine.list("system:auto-report");
+  await quarantine.list("system:auto-report");
+  assert.equal(accessActions(client).filter((action) => action === "mark_covered").length, 1);
+  client.objects.set(`items/${first}/record`, Buffer.from("not sealed"));
+  let items;
+  await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
+  const blocker = (id) => quarantine.autoReportBlocker(items.find((i) => i.id === id), items);
+  assert.equal(blocker(twin), `same file as ${first}`);
+  assert.equal(blocker(other), null);
+  // Deleted without a report: it covers nothing any more.
+  for (const name of [...client.objects.keys()])
+    if (name.startsWith(`items/${first}/`)) client.objects.delete(name);
+  items = await quarantine.list("system:auto-report");
+  assert.equal(blocker(twin), null);
+});
+
+test("a cover that cannot be noted does not stop the list", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  for (let i = 0; i < 2; i++)
+    await quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
+  refusing(client).refused = (name) => name.endsWith("/record");
+  let items;
+  const errors = await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
+  assert.equal(items.length, 2);
+  assert.match(errors[0], /could not note that .* covers/);
+});
+
+test("a file kept first in the other category is not a further match of its own report", () => {
+  const { quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const item = (id, category, attachment_id) => ({
+    id,
+    detected_at: "2026-11-05T09:00:00.000Z",
+    subject: { user_id: "254307281023172608", attachment_id },
+    detection: detection({ category }),
+    content: { stored: true },
+  });
+  const csam = item("a", "csam", "5");
+  const itself = item("b", "harmful-abusive-material", "5");
+  const another = item("c", "harmful-abusive-material", "6");
+  const upload = item("d", "harmful-abusive-material");
+  const related = quarantine.relatedMatches(csam, [csam, itself, another, upload]);
+  assert.deepEqual(related.map((i) => i.id), ["c", "d"]);
+});
+
+test("a hold set between two tries of a write does not lose who, where and the hashes", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const rule = refusing(client);
+  rule.refused = (name) => name.endsWith("/record");
+  const id = quarantine.newId();
+  const input = {
+    id,
+    detection: detection(),
+    content: Buffer.from("file"),
+    subject: { user_id: "254307281023172608", username: "someone" },
+  };
+  await assert.rejects(quarantine.put(input), /away/);
+  rule.refused = () => false;
+  const held = await quarantine.setHold(id, "case 7", "admin:1");
+  assert.match(held.incomplete, /never written/);
+  assert.equal(await quarantine.put(input), id);
+  const item = await quarantine.get(id, "admin:1");
+  assert.equal(item.incomplete, undefined);
+  assert.equal(item.hold.reason, "case 7");
+  assert.equal(item.subject.username, "someone");
+  assert.equal(item.detection.pdq, detection().pdq);
+  assert.equal(item.detected_at, "2026-11-05T10:00:00.000Z");
+});
+
+test("relevant data that came late is reported as the data at the match, and is waited for", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { quarantine } = storeAt(clock);
+  const put = () =>
+    quarantine.put({
+      detection: detection(),
+      content: Buffer.from("file"),
+      subject: {},
+      relevantDataError: "not ready when the file was kept",
+      relevantDataWaitMs: 300_000,
+    });
+  const [id, failed] = [await put(), await put()];
+  const item = await quarantine.get(id, "admin:1");
+  assert.match(quarantine.autoReportBlocker(item), /waiting for the user's data \(until 10:05 UTC\)/);
+  const data = { guild: { name: "A server" }, posted_as: "as an ordinary message by the account" };
+  await quarantine.addRelevantData(id, "at-match", { data }, "system:scanner");
+  await quarantine.addRelevantData(id, "website", { logs: 1 }, "system:website");
+  await quarantine.addRelevantData(failed, "at-match", { error: "the cache is away" }, "system:scanner");
+  clock.t += 300_000;
+  assert.equal(quarantine.autoReportBlocker(item), null);
+  const fields = await quarantine.reportFields(id, "admin:1");
+  assert.deepEqual(fields["7_relevant_data_two_weeks"], {
+    at_match: data,
+    at_match_error: null,
+    added_since: { website: { logs: 1 } },
+  });
+  assert.equal(fields["6_when_and_where"].discord_server_name, "A server");
+  assert.ok(!fields.not_available.some((line) => line.startsWith("Server name")));
+  const without = await quarantine.reportFields(failed, "admin:1");
+  assert.equal(without["7_relevant_data_two_weeks"].at_match_error, "the cache is away");
+});
+
+test("a csam match is not covered by an earlier match of the same file that is not reported", () => {
+  const { quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const item = (id, category, at) => ({
+    id,
+    detected_at: at,
+    subject: { attachment_id: "5" },
+    detection: detection({ category }),
+  });
+  const harmful = item("a", "harmful-abusive-material", "2026-11-05T09:00:00.000Z");
+  const csam = item("b", "csam", "2026-11-05T09:30:00.000Z");
+  const later = item("c", "csam", "2026-11-05T09:40:00.000Z");
+  const all = [harmful, csam, later];
+  assert.equal(quarantine.autoReportBlocker(csam, all), null);
+  assert.equal(quarantine.autoReportBlocker(later, all), "same file as b");
+});
+
+test("NCA: a report that went out is recorded even when the access log cannot be written", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const id = await quarantine.put({ detection: detection(), content: Buffer.from("file"), subject: {} });
+  refusing(client).refused = (name) => name.startsWith("access/");
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ referralID: "r", referralFriendlyID: "NCA-1", reportID: 1 }), { status: 200 });
+  await errorsOf(() => quarantine.submitToNca(id, "system:auto-report", { ...NCA, fetchImpl }));
+  const record = JSON.parse(unseal(KEY, `items/${id}/record`, client.objects.get(`items/${id}/record`)));
+  assert.equal(record.report.reference, "NCA-1");
 });
 
 // ---------------------------------------------------------------- NCA API

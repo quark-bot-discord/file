@@ -1,11 +1,11 @@
 import { Worker } from "worker_threads";
+import type { Sharp } from "sharp";
+import { composeApng, readApng } from "./apng.js";
+import type { Apng } from "./apng.js";
+import { HasherUnavailable, TooManyPixels } from "./errors.js";
 import type { HashReply, HashRequest } from "./pdqWorker.js";
 
-/** sharp or the hash worker could not be loaded: no image can be hashed at all. */
-export class HasherUnavailable extends Error {}
-
-/** Decoding the image would take more memory than one check is allowed. */
-export class TooManyPixels extends Error {}
+export { HasherUnavailable, TooManyPixels } from "./errors.js";
 
 /**
  * Loaded on first use, not at import: sharp is a native module, and a consumer
@@ -108,7 +108,18 @@ const MB_PER_MEGAPIXEL: Record<string, number> = {
   heif: 17,
 };
 const INTERLACED_PNG_MB_PER_MEGAPIXEL = 3.5;
+/** Measured (23 Dec 2026): 433 MB for frames of 9 megapixels laid over each other. */
+const ANIMATED_PNG_MB_PER_MEGAPIXEL = 45;
+/**
+ * All frames of one animated PNG together. 100 frames of 1920x1080, about the
+ * 12 s that a GIF of that size and length takes.
+ */
+const ANIMATED_PNG_PIXELS = 210_000_000;
 const DECODE_BUDGET_MB = 150;
+/** The pages of one TIFF, or the pictures of one AVIF, together. */
+const PAGES_PIXELS = 400_000_000;
+/** An AVIF has fewer than ten. */
+const MAX_BOXES = 1000;
 /** libvips' own ceiling, which applies whatever the format. */
 const MAX_PIXELS = 268_402_689;
 
@@ -139,6 +150,12 @@ export interface PdqFrames {
   frames: (PdqResult & { frame: number })[];
   /** Frames in the file (1 for a still image). */
   total: number;
+  /**
+   * Why a frame that should have been hashed was not (the first such reason).
+   * The hashes there are can still match; without a match the file has not
+   * been checked in full.
+   */
+  problem?: Error;
 }
 
 /**
@@ -151,70 +168,186 @@ export async function pdqHash(image: Buffer): Promise<PdqResult> {
   return frames[0];
 }
 
+/** Formats whose pictures sharp reads by their number. */
+const PAGED = new Set(["gif", "webp", "tiff", "heif"]);
+
+function checkSize(
+  format: string,
+  width: number,
+  height: number,
+  mbPerMegapixel: number,
+) {
+  if (
+    width * height > MAX_PIXELS ||
+    ((width * height) / 1e6) * mbPerMegapixel > DECODE_BUDGET_MB
+  )
+    throw new TooManyPixels(`${format} ${width}x${height}`);
+}
+
+/** Decode one picture, shrunk if it is large, and hash it. */
+async function hashPicture(
+  picture: Sharp,
+  width: number,
+  height: number,
+): Promise<PdqResult> {
+  let pipeline = picture.removeAlpha().toColourspace("srgb");
+  if (width * height > FULL_SIZE_PIXELS) {
+    pipeline = pipeline.resize(SHRUNK_EDGE, SHRUNK_EDGE, {
+      fit: "inside",
+      withoutEnlargement: true,
+    });
+  }
+  const { data, info } = await pipeline
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const result = await hashPixels(data, info.width, info.height, info.channels);
+  return { hash: Buffer.from(result.hash), quality: result.quality };
+}
+
 /**
- * PDQ hashes of every frame of an animated GIF or WebP, up to `maxFrames`
- * (spread evenly across the animation past that), or of the one frame of a
- * still image. Throws as `pdqHash` does.
+ * Whether an AVIF file has a track ("moov") at its top level, where the frames
+ * of a sequence are. Also true of a file with too many boxes to look through.
+ */
+function hasTrack(image: Buffer): boolean {
+  for (let at = 0, seen = 0; at + 8 <= image.length; seen++) {
+    if (
+      seen === MAX_BOXES ||
+      image.toString("latin1", at + 4, at + 8) === "moov"
+    )
+      return true;
+    const size = image.readUInt32BE(at);
+    if (size === 1 && at + 16 <= image.length)
+      at += Math.max(16, Number(image.readBigUInt64BE(at + 8)));
+    else if (size >= 8) at += size;
+    else return false;
+  }
+  return false;
+}
+
+/**
+ * PDQ hashes of every picture in the file, up to `maxFrames` (spread evenly
+ * from the first to the last past that): the frames of an animated GIF, WebP
+ * or PNG, the pages of a TIFF, the pictures of an AVIF, or the one picture of
+ * a still image. Throws as `pdqHash` does when not one could be hashed;
+ * otherwise `problem` says why any other was not.
  */
 export async function pdqHashFrames(
-  image: Buffer,
+  file: Buffer,
   maxFrames: number = DEFAULT_MAX_FRAMES,
 ): Promise<PdqFrames> {
   const sharp = await (loaded ??= load());
 
-  const {
-    width = 0,
-    height = 0,
-    format = "",
-    isProgressive,
-    pages = 1,
-    // Header only, so safe at any size; the limit is applied just below.
-  } = await sharp(image, {
-    failOn: "none",
-    limitInputPixels: false,
-  }).metadata();
-
-  // `height` is one frame's: each frame is decoded on its own below.
-  const megapixels = (width * height) / 1e6;
-  const cost =
-    format === "png" && isProgressive
-      ? INTERLACED_PNG_MB_PER_MEGAPIXEL
-      : (MB_PER_MEGAPIXEL[format] ?? MB_PER_MEGAPIXEL.heif);
-  if (width * height > MAX_PIXELS || megapixels * cost > DECODE_BUDGET_MB) {
-    throw new TooManyPixels(`${format} ${width}x${height}`);
+  let image = file;
+  // An AVIF sequence has a still picture too, which sharp reads only when the
+  // file says it is a still one.
+  if (file.toString("latin1", 4, 12) === "ftypavis") {
+    image = Buffer.from(file);
+    image.write("avif", 8, "latin1");
   }
 
-  const animated = pages > 1 && (format === "gif" || format === "webp");
-  const chosen = animated ? framesToHash(pages, maxFrames) : [0];
+  // Header only, so safe at any size; the limit is applied to each picture.
+  const header = (page: number) =>
+    sharp(image, {
+      failOn: "none",
+      limitInputPixels: false,
+      ...(page > 0 ? { page, pages: 1 } : {}),
+    }).metadata();
+  const first = await header(0);
+  const { format = "", isProgressive } = first;
 
   const frames: PdqFrames["frames"] = [];
-  for (const frame of chosen) {
-    let pipeline = sharp(image, {
-      failOn: "none",
-      sequentialRead: true,
-      ...(animated ? { page: frame, pages: 1 } : {}),
-    })
-      .removeAlpha()
-      .toColourspace("srgb");
-    if (width * height > FULL_SIZE_PIXELS) {
-      pipeline = pipeline.resize(SHRUNK_EDGE, SHRUNK_EDGE, {
-        fit: "inside",
-        withoutEnlargement: true,
-      });
-    }
-    const { data, info } = await pipeline
-      .raw()
-      .toBuffer({ resolveWithObject: true });
+  let problem: Error | undefined;
+  const failed = (error: unknown) => {
+    problem ??= error as Error;
+    // The hasher is gone: the other frames would fail in the same way.
+    return error instanceof HasherUnavailable;
+  };
 
-    const result = await hashPixels(
-      data,
-      info.width,
-      info.height,
-      info.channels,
-    );
-
-    const hash = Buffer.from(result.hash);
-    frames.push({ hash, quality: result.quality, frame });
+  let apng: Apng | undefined;
+  try {
+    if (format === "png") apng = readApng(image);
+  } catch (error) {
+    failed(error);
   }
-  return { frames, total: animated ? pages : 1 };
+  const total = apng?.total ?? (PAGED.has(format) ? (first.pages ?? 1) : 1);
+
+  const chosen = framesToHash(total, maxFrames);
+  let pagesLeft = PAGES_PIXELS;
+  for (const frame of apng ? [0] : chosen) {
+    try {
+      // The pages of a TIFF and the pictures of an AVIF each have a size.
+      const sized = format === "tiff" || format === "heif";
+      const { width = 0, height = 0 } =
+        frame > 0 && sized ? await header(frame) : first;
+      checkSize(
+        format,
+        width,
+        height,
+        format === "png" && isProgressive
+          ? INTERLACED_PNG_MB_PER_MEGAPIXEL
+          : (MB_PER_MEGAPIXEL[format] ?? MB_PER_MEGAPIXEL.heif),
+      );
+      if (sized && (pagesLeft -= width * height) < 0) {
+        failed(new TooManyPixels(`${format}, ${total} pages together`));
+        break;
+      }
+      const picture = sharp(image, {
+        failOn: "none",
+        sequentialRead: true,
+        ...(total > 1 && !apng ? { page: frame, pages: 1 } : {}),
+      });
+      frames.push({ ...(await hashPicture(picture, width, height)), frame });
+    } catch (error) {
+      if (failed(error)) break;
+    }
+  }
+
+  const done = (): PdqFrames => {
+    if (frames.length === 0)
+      throw problem ?? new Error("No picture in the file");
+    return { frames, total, problem };
+  };
+
+  if (apng && chosen.length > 1 && !(problem instanceof HasherUnavailable)) {
+    const { width, height } = apng;
+    const wanted = new Set(chosen.slice(1));
+    let frame = apng.stillIsFrame ? 0 : 1;
+    try {
+      checkSize("animated png", width, height, ANIMATED_PNG_MB_PER_MEGAPIXEL);
+      for await (const { canvas, error } of composeApng(
+        sharp,
+        apng,
+        ANIMATED_PNG_PIXELS,
+      )) {
+        try {
+          if (error) failed(error);
+          if (wanted.has(frame)) {
+            const picture = sharp(canvas, {
+              raw: { width, height, channels: 4 },
+            });
+            frames.push({
+              ...(await hashPicture(picture, width, height)),
+              frame,
+            });
+          }
+        } catch (problemOfFrame) {
+          if (failed(problemOfFrame)) return done();
+        }
+        wanted.delete(frame);
+        frame++;
+        if (wanted.size === 0) break;
+      }
+      if (wanted.size > 0)
+        throw new TooManyPixels(`animated png, ${apng.frames.length} frames`);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  // Nothing here can decode the track of an AVIF sequence: only its still
+  // picture has been checked.
+  if (format === "heif" && !problem && hasTrack(image))
+    problem = new Error("the frames of an AVIF sequence cannot be read");
+
+  return done();
 }

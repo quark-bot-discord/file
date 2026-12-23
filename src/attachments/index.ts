@@ -39,8 +39,10 @@ export interface FoundCopy {
   /** The original size, when the copy recorded it. */
   size: number | null;
   keyVersion: 1 | 2;
-  /** A marker left when the image check matched at download: no file. */
+  /** The image check matched: a marker with no file, unless `hasFile`. */
   withheld: string | null;
+  /** Withheld, but its bytes are still there: the quarantine may not have them. */
+  hasFile?: boolean;
 }
 
 /** `.../attachments/<channel_id>/<attachment_id>/<filename>` */
@@ -101,6 +103,7 @@ export class AttachmentStore {
           size: Number.isSafeInteger(size) && size > 0 ? size : null,
           keyVersion: meta.kv === "2" ? 2 : 1,
           withheld: meta.withheld || null,
+          ...(meta.withheld && head.ContentLength > 0 ? { hasFile: true } : {}),
         });
       } catch (error) {
         if (!notFound(error)) throw error;
@@ -118,7 +121,7 @@ export class AttachmentStore {
     ref: AttachmentRef,
     sizes: number[] = [],
   ): Promise<{ bytes: Buffer; size: number; name: string } | { bytes: null; tried: number[]; copies: number }> {
-    const copies = (await this.find(ref)).filter((c) => !c.withheld);
+    const copies = (await this.find(ref)).filter((c) => !c.withheld || c.hasFile);
     const tried: number[] = [];
     for (const copy of copies) {
       const candidates = [...new Set([copy.size, ...sizes].filter((s): s is number => !!s && s > 0))];

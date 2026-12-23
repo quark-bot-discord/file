@@ -1,4 +1,5 @@
 import { ArachnidShieldMatcher } from "./arachnid.js";
+import { count } from "./counts.js";
 import { Scanner } from "./scanner.js";
 import { quarantineFromEnv } from "../quarantine/index.js";
 import type { Quarantine } from "../quarantine/index.js";
@@ -8,10 +9,13 @@ export { Scanner } from "./scanner.js";
 export type {
   Detection,
   DetectionEvidence,
+  FrameMatch,
   Match,
   Matcher,
   Verdict,
 } from "./scanner.js";
+export { onScanCount, scanCounts } from "./counts.js";
+export type { ScanCountListener, ScanCountName } from "./counts.js";
 export { FileWithheld } from "./withheld.js";
 export type { ScanStage, WithheldReason } from "./withheld.js";
 export {
@@ -34,7 +38,8 @@ export function scanCredentialsSet(env: NodeJS.ProcessEnv = process.env) {
  * configured, in which case nothing is checked and behaviour is unchanged.
  *
  *   ARACHNID_SHIELD_USERNAME, ARACHNID_SHIELD_PASSWORD   turn checking on
- *   ARACHNID_SHIELD_URL          other address for the service
+ *   ARACHNID_SHIELD_URL          other address for the service, https (plain
+ *                                http only for this machine)
  *   FILE_SCAN_ALERT_WEBHOOK      Discord webhook that receives each detection
  *   FILE_SCAN_FAIL_MODE          `closed` (default) or `open`, see Scanner
  *   FILE_SCAN_MAX_BYTES          largest image checked, in bytes, default 32 MiB
@@ -43,7 +48,8 @@ export function scanCredentialsSet(env: NodeJS.ProcessEnv = process.env) {
  *   QUARANTINE_*                 where matches are kept, see quarantineFromEnv
  *
  * With no credentials it logs `[FILE SCAN] NOT WORKING: no credentials` once
- * (when reading process.env) and returns undefined.
+ * (when reading process.env), counts it (`off`) and returns undefined. It also
+ * logs an error when there is no alert webhook, or when the fail mode is open.
  */
 export function scannerFromEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -61,6 +67,7 @@ export function scannerFromEnv(
   if (!username || !password) {
     if (env === process.env && !warnedNoCredentials) {
       warnedNoCredentials = true;
+      count("off", { reason: "no_credentials" });
       console.error(`[FILE SCAN] NOT WORKING: no credentials (${app})`);
     }
     return undefined;
@@ -89,7 +96,17 @@ export function scannerFromEnv(
     maxFrames: positive("FILE_SCAN_MAX_FRAMES"),
     quarantine,
   });
-  if (env === process.env) void scanner.selfTest(app);
+  if (env === process.env) {
+    if (!scanner.alertWebhook)
+      console.error(
+        `[FILE SCAN] NO ALERT WEBHOOK in ${app} (FILE_SCAN_ALERT_WEBHOOK): nobody is told of a match`,
+      );
+    if (!scanner.failClosed)
+      console.error(
+        `[FILE SCAN] FAIL MODE OPEN in ${app} (FILE_SCAN_FAIL_MODE): images that could not be checked are handed out`,
+      );
+    void scanner.selfTest(app);
+  }
   return scanner;
 }
 

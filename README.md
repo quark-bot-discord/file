@@ -13,10 +13,27 @@ the matcher.
 
 | Outcome | At `downloadFile` | At `fetchFile` |
 |---|---|---|
-| Match | Nothing is stored except an empty marker object. Reported. Throws `FileWithheld`. | Not returned. Reported. Throws `FileWithheld`. The stored copy is left to expire. |
+| Match | Nothing is stored except an empty marker object. Reported. Throws `FileWithheld`. | Not returned. Reported. Throws `FileWithheld`. The stored copy is marked as withheld at once, and replaced by the empty marker (under the names of both plans) when the quarantine has the file. |
 | Could not be checked (matcher or hasher down, busy, image too large or undecodable) | Stored, without a "clear" mark | Throws `FileWithheld("unchecked")` unless the file was marked clear when stored. `FILE_SCAN_FAIL_MODE=open` returns it instead. |
 | Clear | Stored, marked clear | Returned |
 | Not an image | Stored | Returned |
+
+A match in one picture of a file counts whatever happened to the others. When
+pictures match in different categories, `csam` names the file, whatever the
+order, and every match is in the record (`matches`; a caller that builds the
+detection from a verdict passes it on). With no match, a file of which any picture could not be checked is not "clear".
+
+A match is made known before anything that can fail: the log line, the count
+and the alert come first, then the marker and the quarantine. A file that the
+quarantine did not take is tried again for 12 hours (at most 50 files and 64
+MiB wait, one is tried at a time; a stored file is read again rather than
+held). When it is given up, a later copy of the file is taken in. The file
+stays withheld throughout.
+
+The file does not wait for `relevantData`. What is not ready at once is added
+to the item when it comes, as the part `at-match`, and a report has it where it
+always was. The item is not reported automatically for 5 minutes meanwhile. A
+read that fails is tried again.
 
 `FileWithheld` has `reason` (`csam`, `harmful-abusive-material`, `unchecked`,
 or whatever else the matcher classified it as) and `stage` (`store` or
@@ -38,12 +55,12 @@ or whatever else the matcher classified it as) and `stage` (`store` or
 | Variable | |
 |---|---|
 | `ARACHNID_SHIELD_USERNAME`, `ARACHNID_SHIELD_PASSWORD` | Turns checking on. Credentials for [Project Arachnid Shield](https://shield.projectarachnid.com/). |
-| `ARACHNID_SHIELD_URL` | Other address for the service. Default `https://shield.projectarachnid.ca/`. |
-| `FILE_SCAN_ALERT_WEBHOOK` | Discord webhook that gets one message per detection: identifiers and hashes, never the file or a link to it. |
-| `FILE_SCAN_FAIL_MODE` | `closed` (default) or `open`. |
+| `ARACHNID_SHIELD_URL` | Other address for the service. Default `https://shield.projectarachnid.com/`. Must be https; plain http only for this machine. With any other address every lookup fails. |
+| `FILE_SCAN_ALERT_WEBHOOK` | Discord webhook that gets one message per detection: identifiers and hashes, never the file or a link to it. Further messages come only when the file was not put in quarantine at the first try. Missing: an error at the start. |
+| `FILE_SCAN_FAIL_MODE` | `closed` (default) or `open`, which is logged as an error at the start. |
 | `FILE_SCAN_MAX_BYTES` | Largest image read into memory to be checked. Default 33554432 (32 MiB). |
 | `FILE_SCAN_CONCURRENCY` | Images decoded at once. Default 2. One decode may use up to about 150 MB. |
-| `FILE_SCAN_MAX_FRAMES` | Frames of an animated GIF or WebP checked. Default 32. |
+| `FILE_SCAN_MAX_FRAMES` | Pictures of one file checked: the frames of an animated GIF, WebP or PNG, the pages of a TIFF, the pictures of an AVIF. Default 32. |
 | `QUARANTINE_BUCKET`, `QUARANTINE_KEY` | The restricted store for matches (below). |
 | `QUARANTINE_S3_URL`, `QUARANTINE_S3_REGION`, `QUARANTINE_S3_ACCESS_KEY_ID`, `QUARANTINE_S3_SECRET_ACCESS_KEY` | Its endpoint and a key for that bucket alone. Fall back to `S3_URI`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_ACCESS_KEY_SECRET`. |
 
@@ -54,7 +71,10 @@ a marker.
 On start-up the scanner hashes a built-in image and makes one lookup, and logs
 `[FILE SCAN] on: ...` or `[FILE SCAN] NOT WORKING ...`.
 
-Each detection is logged as `[FILE SCAN] MATCH {json}`. Pass a `Scanner` with
+Each detection is logged as `[FILE SCAN] MATCH {json}`: the id of its
+quarantine item and where it was found. Who sent it, the hashes and the
+service's answer are only in the sealed record (and the ids and hashes in the
+alert). Pass a `Scanner` with
 `onDetection` to the constructor to record detections elsewhere. Callers can
 pass a last argument to `downloadFile` and `fetchFile`, for example
 `{ message_id, user_id }`, which is included in the detection.
@@ -64,6 +84,39 @@ a match or null) and pass `new Scanner({ matcher })`.
 
 With no credentials, `scannerFromEnv` logs `[FILE SCAN] NOT WORKING: no
 credentials` once and nothing is checked.
+
+### What the host does
+
+At shutdown, after its own downloads and logs have ended and before its
+metrics stop:
+
+```js
+await fileStorage.settled(waitMs); // or scanner.settled(waitMs)
+```
+
+It waits for the alerts, the quarantine and the stored copies of the matches
+found so far, tries once more what is waiting for another try (one file after
+the other, so give it the time there is), and resolves
+with the number of matches whose file is not in quarantine.
+
+For its metrics, once they are ready:
+
+```js
+import { onScanCount } from "file/scan";
+onScanCount((name, labels, value) => counters[name].add(value, labels));
+```
+
+| Count | Labels |
+|---|---|
+| `checks` | `stage`, `result` (`clear`, `match`, `skipped`, `error`), `reason` (`busy`, `too_large`, `too_many_pixels`, `undecodable`, `hasher_unavailable`, `matcher_unavailable`, `featureless`) |
+| `unchecked` | `stage`, `outcome` (`stored`, `withheld`, `returned`, `returned_checked_before`), `reason` (as above, or `no_credentials`) |
+| `partly` | `stage`: clear, with only some of its many frames checked (`FILE_SCAN_MAX_FRAMES`) |
+| `matches` | `stage`, `source`, `category`, `repeat` |
+| `evidence` | `result` (`kept`, `waiting`, `lost`, `no_quarantine`) |
+| `alerts` | `result` (`delivered`, `failed`, `no_webhook`) |
+| `off` | `reason` (`no_credentials`) |
+
+Each reason is also logged, at most once a minute.
 
 ## Quarantine (`file/quarantine`)
 
@@ -79,7 +132,19 @@ relevant data from the two weeks before) into a `Quarantine`:
   `access/` (who, what, when, the item id; never the person's data);
 - `sweep()` deletes an item a year after detection, or a year after the
   report if that is later, and a report reference five years after the report.
-  The bots run it daily.
+  The bots run it daily. What it cannot read it keeps, logs and counts in
+  `failed`, and it goes on with the rest.
+
+A file whose record was never written (the process ended between the two) is
+listed after a day with `incomplete` set, and deleted after a year like the
+others. The alert that names its id says where it was found.
+
+An item whose record cannot be opened is in `list()` too, as a blank with
+`unreadable` set to the reason (a store that does not answer is an error, as
+before). It may have been reported, or be on hold.
+Whoever keeps something elsewhere for each item (the website's register) must
+leave what it has for that id as it is: neither overwrite it with the blank nor
+take the item for deleted.
 
 `reportFields(id)` gives the report's fields (Schedule 1, "where available"),
 and `exportContent(id)` the file sealed under a one-off key, opened with
