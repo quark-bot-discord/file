@@ -26,6 +26,7 @@ export declare class ArachnidShieldMatcher implements Matcher {
         batchSize?: number;
     });
     private get service();
+    private get outage();
     /** The service failed a moment ago, and nobody has to find that out again. */
     get isPaused(): boolean;
     /**

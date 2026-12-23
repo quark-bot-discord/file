@@ -38,20 +38,34 @@ read that fails is tried again.
 
 The readers of an asset get its address and key and make no check. So the
 process that gives these out asks `mayHandOut` first. It is true for an asset
-that has a note of its check: `clear`, or why there was nothing to compare
-(`featureless`, `not_image`). One without a note (stored before the check, or
-while it failed) is checked at that moment, once for all who ask, and noted
-before the answer. A match is dealt with as in `fetchFile`; with no verdict it
-throws `FileWithheld("unchecked")` and the next use tries again. Whoever checks a
-stored asset in another way writes the same note with `noteChecked`.
+that passed the check at its upload (the mark on it is `clear`, or why there was
+nothing to compare: `featureless`, `not_image`). One without a mark (stored
+before the check) is checked at that moment, once for all who ask in the process.
+A match is dealt with as in `fetchFile`; with no verdict it throws
+`FileWithheld("unchecked")` and the next use tries again.
+
+With `checkNotes` (`get` and `set`, in a store that all processes of the host
+share) the result is kept for the next use, under the object's name and ETag, so
+for these bytes only. The stored object is never written for it. The verdict
+decides, and a note only saves the next check: when the notes cannot be read or
+written, that is logged and counted, and the asset is checked at each use. The
+host lets a note expire after the time that the store keeps a file.
+
+That an asset matched is noted first, before it is reported, and wins over the
+mark of its upload: no process hands it out, however long the quarantine takes.
+One that is still there after 12 hours is looked at and reported once more, as
+the process that found it may have ended. Whoever checks a stored asset in
+another way writes the same notes (`noteChecked`, `noteWithheld`).
 
 An image of an asset that could not be checked is not stored, so the next
 request for it tries again. Nobody waits for a service that is down: after a
 request that failed, images of assets are refused at once, unloaded, for 10
-seconds, in the whole process. Then one of them asks. When that fails too, the
-pause is twice as long, up to a minute; when it is answered, all are checked
-again. Attachments do not pause: they are stored unmarked, and each is asked
-about, as a match must not be missed because the request before it failed.
+seconds, in the whole process. Then one of them asks. (One that needs no answer
+does not count: it cannot be decoded, or was asked about before.) When that fails
+too, the pause is twice as long, up to a minute. When it is answered, or a minute
+after a pause in which nobody asked, all are checked again. Attachments do not
+pause: they are stored unmarked, and each is asked about, as a match must not be
+missed because the request before it failed.
 
 `FileWithheld` has `reason` (`csam`, `harmful-abusive-material`, `unchecked`,
 or whatever else the matcher classified it as) and `stage` (`store` or
@@ -148,6 +162,7 @@ onScanCount((name, labels, value) => counters[name].add(value, labels));
 | `matches` | `stage`, `source`, `category`, `repeat` |
 | `evidence` | `result` (`kept`, `waiting`, `lost`, `no_quarantine`) |
 | `alerts` | `result` (`delivered`, `failed`, `no_webhook`) |
+| `notes` | `result` (`written`, `failed`): what the check of a stored asset found, for the next use |
 | `off` | `reason` (`no_credentials`) |
 
 Each reason is also logged, at most once a minute.
@@ -209,7 +224,9 @@ with the reference the portal shows for it, or `submitSupplementary` again.
 `nca.sending_supplement` says why it was sent and whether the file that was owed
 went with it; for one made on the portal itself, say so with `isFileSent`. While
 the first reference is not known (`UNKNOWN_REFERENCE`), `submitSupplementary`
-refuses: the first `recordReport` gives that one.
+refuses: the first `recordReport` gives that one. A reference that a person
+mistyped is corrected with `correctReference`, everywhere it is kept; the access
+log has the old one.
 
 A part of an item that is damaged does not stop a report: it is left out, named
 under `not_available`, and `get` lists it in `unreadable_parts`. When the file

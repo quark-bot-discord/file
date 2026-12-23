@@ -15,6 +15,8 @@ function isPrivate({ protocol, hostname }) {
  */
 const PAUSE_MS = 10000;
 const LONGEST_PAUSE_MS = 60000;
+/** So long after a pause that nobody ended, the failure says nothing more. */
+const FORGET_MS = 60000;
 /**
  * By address and credentials, for every matcher in this process: a host has a
  * FileStorage, and so a matcher, for each of its buckets.
@@ -44,9 +46,16 @@ export class ArachnidShieldMatcher {
     get service() {
         return `${this.url} ${this.authorization}`;
     }
+    get outage() {
+        const outage = outages.get(this.service);
+        if (!outage || Date.now() < outage.until + FORGET_MS)
+            return outage;
+        outages.delete(this.service);
+        return undefined;
+    }
     /** The service failed a moment ago, and nobody has to find that out again. */
     get isPaused() {
-        const outage = outages.get(this.service);
+        const { outage } = this;
         return !!outage && Date.now() < outage.until;
     }
     /**
@@ -57,7 +66,7 @@ export class ArachnidShieldMatcher {
     mayAsk() {
         if (this.isPaused)
             return false;
-        const outage = outages.get(this.service);
+        const { outage } = this;
         if (outage) {
             outage.isProbed = true;
             // Should that caller never ask, the next one does.
@@ -66,7 +75,7 @@ export class ArachnidShieldMatcher {
         return true;
     }
     noteFailure() {
-        const outage = outages.get(this.service);
+        const { outage } = this;
         // One of several that were on their way when the first of them failed.
         if (outage && !outage.isProbed && this.isPaused)
             return;

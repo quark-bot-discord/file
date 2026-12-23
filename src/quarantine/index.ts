@@ -309,6 +309,7 @@ export interface AccessEntry {
     | "export_fields"
     | "export_content"
     | "record_report"
+    | "correct_reference"
     | "set_priority"
     | "set_hold"
     | "add_relevant_data"
@@ -472,6 +473,12 @@ interface ByHand {
 
 /** The reference of a report that is known to be there, and no more. */
 export const UNKNOWN_REFERENCE = "unknown (recorded with another key)";
+
+const cleanReferenceOf = (reference: string) => {
+  const clean = reference.trim();
+  if (!clean || clean.length > 200) throw new Error("The reference must be 1 to 200 characters");
+  return clean;
+};
 
 /** The report that a kept reference is about. */
 const reportOf = (kept: QuarantineReference | undefined): Report | undefined =>
@@ -2068,7 +2075,9 @@ export class Quarantine {
   /**
    * Adds a supplementary report to an item: its reference is kept five years
    * with that of the first report, which stays as it is. The record comes
-   * first, as it is what keeps the report from being sent again.
+   * first, as it is what keeps the report from being sent again. One that a
+   * person recorded while it was being sent is the same report, and gets what
+   * the sender knows of it.
    */
   private async keepSupplementary(
     record: QuarantineRecord,
@@ -2077,9 +2086,9 @@ export class Quarantine {
   ): Promise<QuarantineRecord> {
     const { id, supplementary = [] } = record;
     const { reference, reported_at } = entry;
-    // One whose reference was written and the rest was not is there already.
-    const isKnown = supplementary.includes(entry);
-    const entries = isKnown ? supplementary : [...supplementary, entry];
+    const known = supplementary.find((s) => s.reference === reference);
+    const full = { ...known, ...entry, included: entry.included ?? known?.included };
+    const entries = known ? supplementary.map((s) => (s === known ? full : s)) : [...supplementary, full];
     record.supplementary = entries;
     record.nca = { ...record.nca, ...NOTHING_OPEN };
     if (record.report && isFileSent) {
@@ -2094,8 +2103,9 @@ export class Quarantine {
       kept.expires_at = later(kept.expires_at, addDays(reported_at, REFERENCE_RETENTION_DAYS));
       await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
     }
-    const name = `items/${id}/submitted-${entries.indexOf(entry) + 1}`;
-    if (!isKnown || !(await this.listNames(name)).includes(name))
+    const name = `items/${id}/submitted-${entries.indexOf(full) + 1}`;
+    // Of one whose reference was written and the rest was not, only the rest.
+    if (known !== entry || !(await this.listNames(name)).includes(name))
       await this.putSealed(
         name,
         Buffer.from(JSON.stringify({ reference, reported_at, supplements: record.report?.reference, report: submitted })),
@@ -2119,6 +2129,15 @@ export class Quarantine {
     const { reference, reported_at, via_api } = report;
     const sending = nca?.sending_supplement;
     const known = record.supplementary?.find((s) => s.reference === reference);
+    if (via_api && first.reference === reference) {
+      // A person recorded it while it was being sent: the same report.
+      record.report = { ...first, ...report, included: first.included ?? nca?.sending_included };
+      record.nca = { ...nca, ...NOTHING_OPEN };
+      await this.writeRecord(record);
+      await this.putSubmitted(id, record.report, submitted);
+      await this.logDone({ actor, action: "record_report", id, detail: reference });
+      return record;
+    }
     if (known || first.reference === reference) {
       // Only what could not be written after it is still to do.
       if (sending || !nca?.error?.uncertain)
@@ -2187,6 +2206,65 @@ export class Quarantine {
     return withReport(record, report);
   }
 
+  private putSubmitted(id: string, { reference, reported_at }: Report, report: unknown) {
+    return this.putSealed(`items/${id}/submitted`, Buffer.from(JSON.stringify({ reference, reported_at, report })));
+  }
+
+  /**
+   * Corrects a reference that a person mistyped, everywhere it is kept. The
+   * old one stays in the access log, which is written first. One that the
+   * NCA's own answer gave is not mistyped, and an unknown one is recorded with
+   * `recordReport`.
+   */
+  async correctReference(
+    id: string,
+    { from, to }: { from: string; to: string },
+    actor: string,
+  ): Promise<QuarantineRecord> {
+    if (actor.startsWith("system:")) throw new Error("Only a person corrects a reference");
+    const reference = cleanReferenceOf(to);
+    let record: QuarantineRecord;
+    try {
+      record = await this.readRecord(id);
+    } catch (error) {
+      if (!(error instanceof QuarantineUnreadable)) throw error;
+      record = await this.unreadableRecord(id, error.message);
+    }
+    const all = [...(record.report ? [record.report] : []), ...(record.supplementary ?? [])];
+    const wrong = all.find((r) => r.reference === from);
+    if (!wrong || from === UNKNOWN_REFERENCE) throw new Error(`${from} is not a reference that is recorded for it`);
+    const isByHand = wrong.recorded_by?.startsWith("admin:") && !("via_api" in wrong || "referral_id" in wrong);
+    if (!isByHand) throw new Error(`The reference ${from} was not recorded by hand, so it is not corrected by hand`);
+    if (all.some((r) => r.reference === reference)) throw new Error(`The reference ${reference} is recorded for it already`);
+    await this.logAccess({ actor, action: "correct_reference", id, detail: `${from} -> ${reference}` });
+
+    wrong.reference = reference;
+    if (record.unreadable)
+      await this.putSealed(`items/${id}/by-hand`, Buffer.from(JSON.stringify({ report: wrong as Report } satisfies ByHand)));
+    else await this.writeRecord(record);
+    const corrected = (value: string | undefined) => (value === from ? reference : value);
+    const kept = await this.keptReference(id);
+    if (kept) {
+      kept.reference = corrected(kept.reference)!;
+      if (kept.supplementary) kept.supplementary = kept.supplementary.map((r) => corrected(r)!);
+      await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
+    }
+    for (const name of await this.listNames(`items/${id}/submitted`)) {
+      const found = await this.openable(id, name, () => this.getJson<{ reference: string; supplements?: string }>(name));
+      if (!found?.value) continue;
+      const { value } = found;
+      const now = { ...value, reference: corrected(value.reference), supplements: corrected(value.supplements) };
+      await this.putSealed(name, Buffer.from(JSON.stringify(now)));
+    }
+    for (const other of wrong.included ?? []) {
+      const sent = await this.readRecord(other).catch(() => undefined);
+      if (sent?.included_in?.item !== id || sent.included_in.reference !== from) continue;
+      sent.included_in.reference = reference;
+      await this.writeRecord(sent);
+    }
+    return record;
+  }
+
   /**
    * Record the NCA's reference for a submitted report. The item is then kept
    * at least a year from the report date, and the reference five years. For an
@@ -2217,9 +2295,7 @@ export class Quarantine {
     },
     actor: string,
   ): Promise<QuarantineRecord> {
-    const cleanReference = reference.trim();
-    if (!cleanReference || cleanReference.length > 200)
-      throw new Error("The reference must be 1 to 200 characters");
+    const cleanReference = cleanReferenceOf(reference);
     const reported = new Date(reportedAt);
     if (Number.isNaN(reported.getTime()) || reported > this.now())
       throw new Error("The report date must be a date that has passed");
@@ -2268,16 +2344,7 @@ export class Quarantine {
     kept.hold = record.hold;
     const asSubmitted =
       submitted ?? (await this.fieldsFor(await this.readItem(id)));
-    await this.putSealed(
-      `items/${id}/submitted`,
-      Buffer.from(
-        JSON.stringify({
-          reference: cleanReference,
-          reported_at: reportedIso,
-          report: asSubmitted,
-        }),
-      ),
-    );
+    await this.putSubmitted(id, report, asSubmitted);
     await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
     await this.writeRecord(record);
     await this.logDone({

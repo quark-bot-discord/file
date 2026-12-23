@@ -232,7 +232,9 @@ export declare class Scanner {
      * Check one whole file held in memory. Every frame of an animation is
      * checked, up to `maxFrames`. Never throws.
      */
-    check(file: Buffer, stage?: ScanStage): Promise<Verdict>;
+    check(file: Buffer, stage?: ScanStage, { isOptional }?: {
+        isOptional?: boolean;
+    }): Promise<Verdict>;
     private verdictOn;
     private notHashed;
     /** Count a verdict, and say in the log when there is none. */

@@ -21,6 +21,8 @@ function isPrivate({ protocol, hostname }: URL) {
  */
 const PAUSE_MS = 10_000;
 const LONGEST_PAUSE_MS = 60_000;
+/** So long after a pause that nobody ended, the failure says nothing more. */
+const FORGET_MS = 60_000;
 
 /** A service that did not answer: until when it is not asked. */
 interface Outage {
@@ -90,9 +92,16 @@ export class ArachnidShieldMatcher implements Matcher {
     return `${this.url} ${this.authorization}`;
   }
 
+  private get outage(): Outage | undefined {
+    const outage = outages.get(this.service);
+    if (!outage || Date.now() < outage.until + FORGET_MS) return outage;
+    outages.delete(this.service);
+    return undefined;
+  }
+
   /** The service failed a moment ago, and nobody has to find that out again. */
   get isPaused(): boolean {
-    const outage = outages.get(this.service);
+    const { outage } = this;
     return !!outage && Date.now() < outage.until;
   }
 
@@ -103,7 +112,7 @@ export class ArachnidShieldMatcher implements Matcher {
    */
   mayAsk(): boolean {
     if (this.isPaused) return false;
-    const outage = outages.get(this.service);
+    const { outage } = this;
     if (outage) {
       outage.isProbed = true;
       // Should that caller never ask, the next one does.
@@ -113,7 +122,7 @@ export class ArachnidShieldMatcher implements Matcher {
   }
 
   private noteFailure() {
-    const outage = outages.get(this.service);
+    const { outage } = this;
     // One of several that were on their way when the first of them failed.
     if (outage && !outage.isProbed && this.isPaused) return;
     const waitMs = outage

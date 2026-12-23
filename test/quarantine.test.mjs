@@ -1541,6 +1541,94 @@ test("NCA: a reference recorded while the report is being sent does not hide the
   assert.deepEqual(record.supplementary.map((s) => [s.reference, s.referral_id]), [["NCA-1", "r"]]);
 });
 
+test("NCA: the same reference recorded by hand while the report is being sent is one report, and no failure", async () => {
+  for (const which of ["report", "supplementary"]) {
+    const isFirst = which === "report";
+    const r = isFirst ? await reportable() : await reportedOnce();
+    const reference = isFirst ? "NCA-1" : "NCA-2";
+    const config = {
+      ...r.config,
+      fetchImpl: async () => {
+        await r.quarantine.recordReport(r.id, { reference, reportedAt: "2026-11-05T09:59:00Z" }, "admin:1");
+        return new Response(JSON.stringify({ referralID: "r2", referralFriendlyID: reference, reportID: 2 }), { status: 200 });
+      },
+    };
+    const send = isFirst ? "submitToNca" : "submitSupplementary";
+    const errors = await errorsOf(() => r.quarantine[send](r.id, "system:auto-report", config));
+    assert.deepEqual(errors, []);
+    const item = await r.item();
+    assert.deepEqual([item.nca.error, item.nca.sending_since], [undefined, undefined]);
+    const name = `items/${r.id}/${isFirst ? "submitted" : "submitted-1"}`;
+    const { report } = JSON.parse(unseal(KEY, name, r.client.objects.get(name)).toString("utf8"));
+    assert.equal(report.via, "api", "what was sent, not the fields as they stood");
+    assert.equal(item.report.reference, "NCA-1");
+    if (isFirst) {
+      assert.deepEqual([item.report.via_api.referral_id, item.supplementary], ["r2", undefined]);
+      continue;
+    }
+    assert.deepEqual(item.supplementary.map((s) => [s.reference, s.referral_id]), [["NCA-2", "r2"]]);
+    assert.equal(item.report.file_not_sent, undefined);
+    assert.deepEqual(r.stored(`references/${r.id}`).supplementary, ["NCA-2"]);
+  }
+});
+
+test("a person corrects a reference that was mistyped, everywhere it is kept, and the access log has the old one", async () => {
+  const r = await reportable();
+  const other = await r.quarantine.put({
+    detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }),
+    content: Buffer.from("another"),
+    subject: {},
+  });
+  r.during(lostAnswer);
+  await errorsOf(() => r.quarantine.submitToNca(r.id, "admin:1", r.config).catch(() => {}));
+  const at = { reportedAt: "2026-11-05T09:59:00Z" };
+  await r.quarantine.recordReport(r.id, { reference: "NAC-1", ...at }, "admin:1");
+  await r.quarantine.recordReport(r.id, { reference: "NAC-2", ...at }, "admin:1");
+  await r.quarantine.list("admin:1");
+  await r.quarantine.correctReference(r.id, { from: "NAC-1", to: " NCA-1 " }, "admin:2");
+  await r.quarantine.correctReference(r.id, { from: "NAC-2", to: "NCA-2" }, "admin:2");
+
+  const stored = (name) => JSON.parse(unseal(KEY, name, r.client.objects.get(name)).toString("utf8"));
+  const item = await r.item();
+  assert.deepEqual([item.report.reference, item.supplementary[0].reference], ["NCA-1", "NCA-2"]);
+  const kept = stored(`references/${r.id}`);
+  assert.deepEqual([kept.reference, kept.supplementary], ["NCA-1", ["NCA-2"]]);
+  assert.equal(stored(`items/${r.id}/submitted`).reference, "NCA-1");
+  const further = stored(`items/${r.id}/submitted-1`);
+  assert.deepEqual([further.reference, further.supplements], ["NCA-2", "NCA-1"]);
+  assert.equal(stored(`items/${other}/record`).included_in.reference, "NCA-1");
+  const log = await r.quarantine.accessLog("admin:1", 100);
+  assert.deepEqual(
+    log.filter((e) => e.action === "correct_reference").map((e) => [e.actor, e.detail]).sort(),
+    [["admin:2", "NAC-1 -> NCA-1"], ["admin:2", "NAC-2 -> NCA-2"]],
+  );
+});
+
+test("a reference is not corrected by the service itself, to one that is there, without the log, or when nobody typed it", async () => {
+  const r = await reportedOnce();
+  await r.byHand("NAC-2");
+  const correct = (from, to, actor = "admin:1") => r.quarantine.correctReference(r.id, { from, to }, actor);
+  await assert.rejects(correct("NAC-2", "NCA-2", "system:x"), /Only a person/);
+  await assert.rejects(correct("NAC-2", " "), /1 to 200/);
+  await assert.rejects(correct("NAC-2", "NCA-1"), /NCA-1 is recorded for it already/);
+  await assert.rejects(correct("NAC-3", "NCA-3"), /NAC-3 is not a reference/);
+  await assert.rejects(correct("NCA-1", "NCA-9"), /not recorded by hand/, "the NCA's own answer gave it");
+  refusing(r.client).refused = (name) => name.startsWith("access/");
+  await assert.rejects(correct("NAC-2", "NCA-2"));
+  assert.equal(r.stored(`items/${r.id}/record`).supplementary[0].reference, "NAC-2");
+});
+
+test("the mistyped reference of an item whose record cannot be opened is corrected beside it", async () => {
+  const d = await withDamaged();
+  const record = d.client.objects.get(`items/${d.damaged}/record`);
+  await d.quietly(() => d.quarantine.recordReport(d.damaged, { reference: "NAC-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));
+  await d.quietly(() => d.quarantine.correctReference(d.damaged, { from: "NAC-7", to: "NCA-7" }, "admin:1"));
+  assert.equal((await d.item(d.damaged)).report.reference, "NCA-7");
+  assert.equal(d.client.objects.get(`items/${d.damaged}/record`), record);
+  const unknown = "unknown (recorded with another key)";
+  await d.quietly(() => assert.rejects(d.wrongKey.correctReference(d.damaged, { from: unknown, to: "NCA-8" }, "admin:1"), /is not a reference/));
+});
+
 test("NCA: no supplementary report while the first reference is not known; a person records that first", async () => {
   const d = await withDamaged();
   await d.quietly(() => d.quarantine.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));

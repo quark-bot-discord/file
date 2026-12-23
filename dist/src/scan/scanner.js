@@ -208,10 +208,10 @@ export class Scanner {
      * Check one whole file held in memory. Every frame of an animation is
      * checked, up to `maxFrames`. Never throws.
      */
-    async check(file, stage = "upload") {
-        return this.noted(stage, await this.verdictOn(file));
+    async check(file, stage = "upload", { isOptional = false } = {}) {
+        return this.noted(stage, await this.verdictOn(file, isOptional));
     }
-    async verdictOn(file) {
+    async verdictOn(file, isOptional) {
         if (!isHashableImage(file))
             return { status: "skipped", reason: "not_image" };
         if (this.unavailable)
@@ -226,7 +226,10 @@ export class Scanner {
         const usable = pdq.frames.filter((f) => f.quality >= MIN_QUALITY);
         const frames = { total: pdq.total, checked: pdq.frames.length };
         const hashes = [...new Set(usable.map((f) => f.hash.toString("base64")))];
-        const answers = await Promise.allSettled(hashes.map((hash) => this.lookupOne(Buffer.from(hash, "base64"))));
+        // Asked for the first hash that is really looked up, and for all of them.
+        let isAllowed;
+        const mayAsk = () => (isAllowed ?? (isAllowed = !isOptional || (this.matcher.mayAsk?.() ?? true)));
+        const answers = await Promise.allSettled(hashes.map((hash) => this.lookupOne(Buffer.from(hash, "base64"), mayAsk)));
         const unanswered = answers.find((a) => a.status === "rejected");
         if (unanswered)
             this.complain("matcher_unavailable", `MATCHER UNAVAILABLE: ${unanswered.reason.message}`);
@@ -291,11 +294,13 @@ export class Scanner {
         return verdict;
     }
     /** One hash looked up, through the cache. Throws if the matcher fails. */
-    async lookupOne(hash) {
+    async lookupOne(hash, mayAsk) {
         const key = hash.toString("base64");
         const cached = this.cache.get(key);
         if (cached && cached.expires > Date.now())
             return cached.verdict;
+        if (!mayAsk())
+            throw new Error("it failed a moment ago, and is not asked again yet");
         const match = await this.matcher.lookup(hash);
         const verdict = match
             ? { status: "match", hash: key, provider: this.matcher.name, ...match }
@@ -341,11 +346,11 @@ export class Scanner {
         if (!(await this.acquire(stage === "store" ? this.maxWaiting : Infinity)))
             return unread({ status: "error", reason: "busy" });
         try {
-            if (isOptional && this.matcher.mayAsk?.() === false)
+            if (isOptional && this.matcher.isPaused)
                 return unread({ status: "error", reason: "matcher_unavailable" });
             const file = await readAll(stream, this.maxBytes, this.readTimeoutMs);
             return {
-                verdict: await this.check(file, stage),
+                verdict: await this.check(file, stage, { isOptional }),
                 stream: Readable.from([file], { objectMode: false }),
                 file,
             };

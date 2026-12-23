@@ -232,7 +232,7 @@ export interface AccessEntry {
     time: string;
     /** `admin:<discord id>`, or `system:<what>` for the apps themselves. */
     actor: string;
-    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
+    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "correct_reference" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
     id?: string;
     detail?: string;
 }
@@ -727,7 +727,9 @@ export declare class Quarantine {
     /**
      * Adds a supplementary report to an item: its reference is kept five years
      * with that of the first report, which stays as it is. The record comes
-     * first, as it is what keeps the report from being sent again.
+     * first, as it is what keeps the report from being sent again. One that a
+     * person recorded while it was being sent is the same report, and gets what
+     * the sender knows of it.
      */
     private keepSupplementary;
     /**
@@ -741,6 +743,17 @@ export declare class Quarantine {
      * record, which is not touched. Once: a second one would hide the first.
      */
     private recordBeside;
+    private putSubmitted;
+    /**
+     * Corrects a reference that a person mistyped, everywhere it is kept. The
+     * old one stays in the access log, which is written first. One that the
+     * NCA's own answer gave is not mistyped, and an unknown one is recorded with
+     * `recordReport`.
+     */
+    correctReference(id: string, { from, to }: {
+        from: string;
+        to: string;
+    }, actor: string): Promise<QuarantineRecord>;
     /**
      * Record the NCA's reference for a submitted report. The item is then kept
      * at least a year from the report date, and the reference five years. For an
