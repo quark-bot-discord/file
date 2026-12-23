@@ -163,14 +163,7 @@ export async function pdqHashFrames(image, maxFrames = DEFAULT_MAX_FRAMES) {
             .raw()
             .toBuffer({ resolveWithObject: true });
         const result = await hashPixels(data, info.width, info.height, info.channels);
-        // pdq-wasm returns the sixteen 16-bit words least significant first.
-        // Every other PDQ tool, and every hash database, has them most
-        // significant first. Sent unreordered, a hash would never match anything.
-        const hash = Buffer.alloc(32);
-        for (let word = 0; word < 16; word++) {
-            hash[word * 2] = result.hash[(15 - word) * 2];
-            hash[word * 2 + 1] = result.hash[(15 - word) * 2 + 1];
-        }
+        const hash = Buffer.from(result.hash);
         frames.push({ hash, quality: result.quality, frame });
     }
     return { frames, total: animated ? pages : 1 };

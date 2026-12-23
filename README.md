@@ -8,7 +8,7 @@ before it is stored (`downloadFile`) and again before it is handed back
 (`fetchFile`), because the database of known material grows in between.
 
 The file never leaves the process. A PDQ perceptual hash is computed locally
-(`sharp` to decode, `pdq-wasm` to hash) and only that 32-byte hash is sent to
+(`sharp` to decode, `native/pdq.c` to hash) and only that 32-byte hash is sent to
 the matcher.
 
 | Outcome | At `downloadFile` | At `fetchFile` |
