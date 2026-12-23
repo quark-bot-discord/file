@@ -1448,7 +1448,7 @@ test("NCA: a supplementary report whose end is not known is settled by its refer
   r.during(lostAnswer);
   await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "system:auto-report", r.config), /hang up/));
   const open = (await r.item()).nca;
-  assert.deepEqual([open.error.uncertain, open.sending_supplement.with_file], [true, true]);
+  assert.deepEqual([open.error.uncertain, open.sending_supplement.has_file], [true, true]);
 
   const record = await r.byHand("NCA-2");
   const { file_not_sent, ...rest } = first;

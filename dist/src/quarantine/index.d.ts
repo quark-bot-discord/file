@@ -165,7 +165,7 @@ export interface QuarantineRecord {
          */
         sending_supplement?: {
             reason: string;
-            with_file: boolean;
+            has_file: boolean;
         };
         /**
          * The last failure. `permanent`: not tried again automatically, because

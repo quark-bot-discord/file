@@ -228,7 +228,7 @@ export interface QuarantineRecord {
      * Set when that report is a supplementary one: why it is sent, and
      * whether the file that the first report lacked goes with it.
      */
-    sending_supplement?: { reason: string; with_file: boolean };
+    sending_supplement?: { reason: string; has_file: boolean };
     /**
      * The last failure. `permanent`: not tried again automatically, because
      * the NCA refused it or because it may have been received (`uncertain`).
@@ -2036,7 +2036,7 @@ export class Quarantine {
       }));
       if (!built.files.some((f) => f.name !== "quark-report.json"))
         throw new NcaLocalError("there is no stored file to send");
-      await beforeSending(() => this.startSending(id, at, built.included, { reason: why, with_file: resend }));
+      await beforeSending(() => this.startSending(id, at, built.included, { reason: why, has_file: resend }));
       result = await submitReferral(config, built.payload, built.files);
     } catch (error) {
       await this.noteFailure(id, actor, error, at);
@@ -2140,7 +2140,7 @@ export class Quarantine {
         ...(nca?.sending_included ? { included: nca.sending_included } : {}),
       },
       {
-        isFileSent: isFileSent ?? sending?.with_file ?? false,
+        isFileSent: isFileSent ?? sending?.has_file ?? false,
         submitted: submitted ?? (await this.fieldsFor(await this.readItem(id))),
       },
     );

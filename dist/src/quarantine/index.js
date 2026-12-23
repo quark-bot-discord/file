@@ -1503,7 +1503,7 @@ export class Quarantine {
             }));
             if (!built.files.some((f) => f.name !== "quark-report.json"))
                 throw new NcaLocalError("there is no stored file to send");
-            await beforeSending(() => this.startSending(id, at, built.included, { reason: why, with_file: resend }));
+            await beforeSending(() => this.startSending(id, at, built.included, { reason: why, has_file: resend }));
             result = await submitReferral(config, built.payload, built.files);
         }
         catch (error) {
@@ -1586,7 +1586,7 @@ export class Quarantine {
             ...(via_api ? { referral_id: via_api.referral_id } : { recorded_by: actor }),
             ...(nca?.sending_included ? { included: nca.sending_included } : {}),
         }, {
-            isFileSent: isFileSent ?? sending?.with_file ?? false,
+            isFileSent: isFileSent ?? sending?.has_file ?? false,
             submitted: submitted ?? (await this.fieldsFor(await this.readItem(id))),
         });
         await this.logDone({ actor, action: "record_report", id, detail: `${reference} supplements ${first.reference}` });
