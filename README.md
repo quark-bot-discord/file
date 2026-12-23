@@ -148,7 +148,20 @@ others. The alert that names its id says where it was found.
 
 An item whose record cannot be opened is in `list()` too, as a blank with
 `unreadable` set to the reason (a store that does not answer is an error, as
-before). It may have been reported, or be on hold.
+before). It may have been reported, or be on hold. The likely cause is one
+service with another `QUARANTINE_KEY`: with the right key it opens again, so
+the damaged record is never written over. A person settles the item:
+
+- `recordReport` keeps a reference beside the record, once. For a service with
+  another key the reference is unknown, but the item counts as reported.
+- `deleteUnreported` deletes the item, with a reason, when it is the only one
+  that cannot be opened and another record opens. In any other case the key is
+  the likely cause, and what would be deleted is not damaged. It is refused for
+  a reported item until its year is over, and for one on legal hold. A hold is
+  kept beside the record (`items/<id>/hold`) as well as in it, and the access
+  log is asked for a hold from before that.
+
+The sweep keeps such an item: once its time is over, a person deletes it.
 Whoever keeps something elsewhere for each item (the website's register) must
 leave what it has for that id as it is: neither overwrite it with the blank nor
 take the item for deleted.
@@ -163,8 +176,9 @@ next round tries again.
 
 A part of an item that is damaged does not stop a report: it is left out, named
 under `not_available`, and `get` lists it in `unreadable_parts`. When the file
-itself is damaged, the report goes out without it (`withoutFile`). A reference
-can be recorded by hand in both cases.
+itself is damaged, a person sends the report without it (`withoutFile`), and
+supplementary reports with further matches go out and name it as missing. With
+the right key, a reference can be recorded by hand for every item.
 
 An item that a report of the same attachment covers gets an object
 `covered-by`, so that this holds when the reported item is damaged later, or
@@ -175,8 +189,10 @@ The same file can be here twice, as `csam` and under another category. The
 other item is not CSEA content by its category, but its file is.
 `csamTwin(item, items)` gives the id of the csam item, and `deleteUnreported` refuses the
 other one. A host that clears items of other categories after a time leaves out
-those with a twin, and clears nothing in a round in which an item is
-`unreadable`: that one could be the twin.
+those with a twin. While an item is `unreadable`, it clears nothing that this
+one could be the twin of. The register can rule that out: what it has for the
+item was written while its record opened. `deleteUnreported` checks this for
+`system:` actors.
 
 `reportFields(id)` gives the report's fields (Schedule 1, "where available"),
 and `exportContent(id)` the file sealed under a one-off key, opened with
