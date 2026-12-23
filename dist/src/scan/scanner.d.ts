@@ -148,6 +148,12 @@ export declare class Scanner {
     quarantine?: Quarantine;
     maxBytes: number;
     failClosed: boolean;
+    /**
+     * Set when this process cannot check at all, e.g. `no_credentials`: every
+     * image gets it as its reason, unread. Not even an image that passed the
+     * check when it was stored is handed out then, unless `failClosed` is off.
+     */
+    unavailable?: string;
     onDetection?: (detection: Detection) => void;
     onQuarantined?: (id: string, detection: Detection) => void;
     alertWebhook?: string;
@@ -175,7 +181,7 @@ export declare class Scanner {
     /** What the alerts that are not delivered yet are about. */
     private unsent;
     private complaints;
-    constructor({ matcher, hasher, frameHasher, maxFrames, quarantine, maxBytes, concurrency, maxWaiting, maxWaitMs, readTimeoutMs, failClosed, onDetection, onQuarantined, alertWebhook, }: {
+    constructor({ matcher, hasher, frameHasher, maxFrames, quarantine, maxBytes, concurrency, maxWaiting, maxWaitMs, readTimeoutMs, failClosed, unavailable, onDetection, onQuarantined, alertWebhook, }: {
         matcher: Matcher;
         /** Computes the hash of one frame. Only replaced in tests. */
         hasher?: (image: Buffer) => Promise<PdqResult>;
@@ -207,6 +213,8 @@ export declare class Scanner {
          * lets it through.
          */
         failClosed?: boolean;
+        /** Why this process cannot check any image, if so. */
+        unavailable?: string;
         onDetection?: (detection: Detection) => void;
         /**
          * Called once a match is in quarantine, e.g. to have the website add

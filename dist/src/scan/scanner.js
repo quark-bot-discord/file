@@ -158,7 +158,7 @@ const categoryLabel = (category) => category === CSAM || category === "harmful-a
     ? category
     : "other";
 export class Scanner {
-    constructor({ matcher, hasher, frameHasher, maxFrames = DEFAULT_MAX_FRAMES, quarantine, maxBytes = 32 * 1024 * 1024, concurrency = 2, maxWaiting = 200, maxWaitMs = 20000, readTimeoutMs = 30000, failClosed = true, onDetection, onQuarantined, alertWebhook, }) {
+    constructor({ matcher, hasher, frameHasher, maxFrames = DEFAULT_MAX_FRAMES, quarantine, maxBytes = 32 * 1024 * 1024, concurrency = 2, maxWaiting = 200, maxWaitMs = 20000, readTimeoutMs = 30000, failClosed = true, unavailable, onDetection, onQuarantined, alertWebhook, }) {
         this.active = 0;
         this.waiting = [];
         this.cache = new Map();
@@ -199,6 +199,7 @@ export class Scanner {
         this.maxWaitMs = maxWaitMs;
         this.readTimeoutMs = readTimeoutMs;
         this.failClosed = failClosed;
+        this.unavailable = unavailable;
         this.onDetection = onDetection;
         this.onQuarantined = onQuarantined;
         this.alertWebhook = alertWebhook;
@@ -213,6 +214,8 @@ export class Scanner {
     async verdictOn(file) {
         if (!isHashableImage(file))
             return { status: "skipped", reason: "not_image" };
+        if (this.unavailable)
+            return { status: "error", reason: this.unavailable };
         let pdq;
         try {
             pdq = await this.frameHasher(file, this.maxFrames);
@@ -326,6 +329,8 @@ export class Scanner {
         }
         if (!isHashableImage(head))
             return unread({ status: "skipped", reason: "not_image" });
+        if (this.unavailable)
+            return unread({ status: "error", reason: this.unavailable });
         if (size > this.maxBytes)
             return unread({ status: "error", reason: "too_large" });
         // New uploads do not queue without limit: a file that is not checked now

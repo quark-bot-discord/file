@@ -32,6 +32,7 @@
  *                         after the match (the website's archive, cases and
  *                         tickets for a bot match)
  *   items/<id>/submitted  sealed JSON: the report as submitted to the NCA
+ *   items/<id>/covered-by sealed JSON: the reported item of the same file
  *   references/<id>       sealed JSON: QuarantineReference
  *   settings/nca-api-key  sealed JSON: NcaApiKeyRecord, the NCA API key
  *                         entered on the admin page (it lasts six months)
@@ -58,6 +59,8 @@ export const REFERENCE_RETENTION_DAYS = 5 * 365;
 /** The report register: six years from a case's last change. */
 export const REGISTER_RETENTION_DAYS = 6 * 365;
 const MAGIC = Buffer.from("QZ1");
+/** A report that was being sent longer ago than this is not under way any more. */
+const SENDING_MS = 10 * 60 * 1000;
 /** What `seal` puts before the bytes: the magic, the nonce and the tag. */
 const SEAL_BYTES = 31;
 /** The part that holds the relevant data read at the match, when it came late. */
@@ -86,6 +89,7 @@ export class QuarantineNotFound extends Error {
 export class QuarantineUnreadable extends Error {
 }
 const ITEM_ID = /^([a-z0-9]+)-[0-9a-f]{12}$/;
+const CHECK_PORTAL = 'Check "Previously submitted reports" on the portal: if it is there, record its reference; if not, use Report to the NCA now';
 const NO_RECORD = "its record was never written";
 const attachmentOf = (item) => item.subject.attachment_id ?? item.detection.attachment_id;
 /**
@@ -99,6 +103,9 @@ async function beforeSending(work) {
     catch (error) {
         if (error instanceof NcaLocalError)
             throw error;
+        // It will not open the next time either: somebody has to look.
+        if (error instanceof QuarantineUnreadable)
+            throw new NcaLocalError(`a part of the item cannot be opened (${error.message})`);
         throw new NcaNotSentError(error.message, error);
     }
 }
@@ -274,7 +281,7 @@ export class Quarantine {
      * ordinary log, which then has the entry's place.
      */
     async logDone(entry) {
-        await this.logAccess(entry).catch((error) => console.error(`[FILE SCAN] quarantine: ${entry.action} of ${entry.id} is done, but its access log entry could not be written (${error.message}): ${this.now().toISOString()} ${entry.actor}`));
+        await this.logAccess(entry).catch((error) => console.error(`[FILE SCAN] quarantine: ${entry.action} of ${entry.id} is done, but its access log entry could not be written (${error.message}): ${this.now().toISOString()} ${entry.actor}${entry.detail ? ` ${entry.detail}` : ""}`));
     }
     /** The access log, newest first, up to `limit` entries. */
     async accessLog(actor, limit = 200) {
@@ -418,18 +425,20 @@ export class Quarantine {
             incomplete: NO_RECORD,
         };
     }
-    /** Every item's id, whether its record is there, and the size of its file. */
+    /** Every item's id, which parts are there, and the size of its file. */
     async items() {
         const items = new Map();
         for (const { name, size } of await this.listObjects("items/")) {
             const [, id, part] = name.split("/");
             if (!ITEM_ID.test(id))
                 continue;
-            const item = items.get(id) ?? { hasRecord: false };
+            const item = items.get(id) ?? { hasRecord: false, isCovered: false };
             if (part === "record")
                 item.hasRecord = true;
             if (part === "content")
                 item.bytes = Math.max(0, size - SEAL_BYTES);
+            if (part === "covered-by")
+                item.isCovered = true;
             items.set(id, item);
         }
         return items;
@@ -445,14 +454,17 @@ export class Quarantine {
         const latest = this.now().getTime() - RECORD_WAIT_MS;
         const items = [...(await this.items())].sort(([a], [b]) => (a < b ? 1 : -1));
         const records = [];
-        for (const [id, { hasRecord, bytes }] of items) {
+        for (const [id, { hasRecord, bytes, isCovered }] of items) {
             if (!hasRecord) {
                 if (timeOf(id).getTime() < latest)
                     records.push({ ...blankRecord(id, bytes), incomplete: NO_RECORD });
                 continue;
             }
             try {
-                records.push(await this.readRecord(id));
+                const record = await this.readRecord(id);
+                if (isCovered)
+                    record.nca = { ...record.nca, covered_by: await this.coverOf(id) };
+                records.push(record);
             }
             catch (error) {
                 if (error instanceof QuarantineNotFound)
@@ -587,7 +599,8 @@ export class Quarantine {
      * stored for it goes; the access log keeps who deleted it, when and why.
      *
      * Refused for an item already reported (regulation 8 keeps it a year from
-     * the report) and for one on legal hold.
+     * the report), for one on legal hold, and for one whose file is also here as
+     * csam (`csamTwin`): that one decides about the file.
      */
     async deleteUnreported(id, reason, actor) {
         const record = await this.readRecord(id);
@@ -600,11 +613,17 @@ export class Quarantine {
         const clean = reason.trim();
         if (!clean || clean.length > 500)
             throw new Error("The reason must be 1 to 500 characters");
+        const all = await this.allRecords();
+        const twin = this.csamTwin(record, all);
+        if (!twin && actor.startsWith("system:") && all.some((o) => o.unreadable))
+            throw new Error("An item cannot be read, and it may be this file: nothing is deleted automatically until that is settled");
+        if (twin)
+            throw new Error(`The same file is item ${twin.id}, classified csam: this one is kept with it`);
         for (const name of await this.listNames(`items/${id}/`))
             if (name !== `items/${id}/record`)
                 await this.remove(name);
         await this.remove(`items/${id}/record`);
-        await this.logAccess({ actor, action: "delete_unreported", id, detail: clean });
+        await this.logDone({ actor, action: "delete_unreported", id, detail: clean });
     }
     async writeRecord(record) {
         await this.putSealed(`items/${record.id}/record`, Buffer.from(JSON.stringify(record)));
@@ -719,6 +738,8 @@ export class Quarantine {
             return "already reported";
         if (record.incomplete)
             return `${record.incomplete}: find the match by this id in the alerts and report it by hand`;
+        if (record.nca?.sending_since)
+            return `a report of it was being sent at ${record.nca.sending_since.slice(0, 16).replace("T", " ")} UTC, and how that ended is not known: it may have reached the NCA. ${CHECK_PORTAL}`;
         if (record.unreadable)
             return `its record cannot be read (${record.unreadable}): it may have been reported already`;
         const until = record.relevant_data_until;
@@ -732,7 +753,7 @@ export class Quarantine {
         if (record.nca?.paused)
             return `paused: ${record.nca.paused.reason}`;
         if (record.nca?.error?.uncertain)
-            return `the last attempt may have reached the NCA (${record.nca.error.message}). Check "Previously submitted reports" on the portal: if it is there, record its reference; if not, use Report to the NCA now`;
+            return `the last attempt may have reached the NCA (${record.nca.error.message}). ${CHECK_PORTAL}`;
         if (record.nca?.error?.local)
             return `not sent: ${record.nca.error.message}`;
         if (record.nca?.error?.permanent)
@@ -741,6 +762,9 @@ export class Quarantine {
             return "recorded for a decision by hand";
         if (record.intake && !record.priority)
             return "set the priority first: a report received by hand may describe a child at risk now (priority 1 or 2)";
+        const twin = this.csamTwin(record, others);
+        if (twin)
+            return `same file as ${twin.id}, which is csam`;
         if (!record.intake && record.detection.category !== "csam")
             return `classified ${record.detection.category}: decide by hand whether it is reportable`;
         const covering = this.coveredBy(record, others);
@@ -761,26 +785,50 @@ export class Quarantine {
                 o.detected_at < record.detected_at ||
                 (o.detected_at === record.detected_at && o.id < record.id))) ?? others.find((o) => o.unreadable && o.id === record.nca?.covered_by));
     }
-    /** Writes on each item which other one covers it, when that is first seen. */
+    /**
+     * The csam item of the same attachment, for an item of another category: the
+     * same file, classified twice. That file is CSEA content whatever this item
+     * says, so this one is not cleared as if it were not.
+     */
+    csamTwin(record, others) {
+        const attachment = attachmentOf(record);
+        if (!attachment || record.intake || record.detection.category === "csam")
+            return undefined;
+        return others.find((o) => attachmentOf(o) === attachment && o.detection.category === "csam");
+    }
+    /**
+     * Notes for each item which report covers it, when that is first seen, so
+     * that it holds if the reported item's record is damaged later. In an object
+     * of its own: the item's record may be changed by somebody at this moment.
+     */
     async noteCovered(records, actor) {
         for (const record of records) {
             if (record.report || record.unreadable || record.incomplete)
                 continue;
             if (!record.intake && record.detection.category !== "csam")
                 continue;
-            const by = this.coveredBy(record, records)?.id;
-            if (!by || record.nca?.covered_by === by)
+            const covering = this.coveredBy(record, records);
+            if (!covering?.report || record.nca?.covered_by === covering.id)
                 continue;
+            const by = covering.id;
             try {
-                const fresh = await this.readRecord(record.id);
-                fresh.nca = { ...fresh.nca, covered_by: by };
-                await this.writeRecord(fresh);
-                record.nca = fresh.nca;
+                await this.putSealed(`items/${record.id}/covered-by`, Buffer.from(JSON.stringify({ id: by, at: this.now().toISOString() })));
+                record.nca = { ...record.nca, covered_by: by };
                 await this.logDone({ actor, action: "mark_covered", id: record.id, detail: by });
             }
             catch (error) {
                 console.error(`[FILE SCAN] quarantine: could not note that ${by} covers ${record.id}: ${error.message}`);
             }
+        }
+    }
+    async coverOf(id) {
+        try {
+            return (await this.getJson(`items/${id}/covered-by`))?.id;
+        }
+        catch (error) {
+            if (!(error instanceof QuarantineUnreadable))
+                throw error;
+            return undefined;
         }
     }
     /**
@@ -804,6 +852,8 @@ export class Quarantine {
             bytes = await this.getSealed(`items/${record.id}/content`);
         }
         catch (error) {
+            if (!(error instanceof QuarantineUnreadable))
+                throw error;
             throw new NcaLocalError(`the stored file could not be opened (${error.message})`);
         }
         if (!bytes)
@@ -940,26 +990,117 @@ export class Quarantine {
     /** Mark matches as sent with a report: kept a year from it, never cleared. */
     async markIncluded(included, item, reference, at, actor) {
         for (const other of included) {
-            const record = await this.readRecord(other.id);
-            record.included_in = { item, reference, at };
-            record.expires_at = later(record.expires_at, addDays(at, RETENTION_DAYS));
-            await this.writeRecord(record);
-            await this.logDone({ actor, action: "include_in_report", id: other.id, detail: `${reference} (${item})` });
+            try {
+                const record = await this.readRecord(other.id);
+                record.included_in = { item, reference, at };
+                record.expires_at = later(record.expires_at, addDays(at, RETENTION_DAYS));
+                await this.writeRecord(record);
+                await this.logDone({ actor, action: "include_in_report", id: other.id, detail: `${reference} (${item})` });
+            }
+            catch (error) {
+                console.error(`[FILE SCAN] quarantine: ${other.id} was sent with ${reference} (${item}), but that could not be written on it: ${error.message}`);
+            }
         }
     }
-    async noteFailure(record, actor, action, error, at) {
+    /**
+     * Changes what an item says about its reporting. Read again just before, so
+     * that a hold or a priority set in the meantime stays.
+     */
+    async editNca(id, edit) {
+        const record = await this.readRecord(id);
+        record.nca = edit(record.nca ?? {});
+        await this.writeRecord(record);
+    }
+    /**
+     * Says on the item that a report is about to go out, before it does. Should
+     * this process end, or the store fail, before the result is written, the
+     * next round knows that the NCA may have it.
+     */
+    startSending(id, at) {
+        return this.editNca(id, (nca) => {
+            this.refuseWhileSending(nca.sending_since);
+            return {
+                ...nca,
+                attempts: (nca.attempts ?? 0) + 1,
+                last_attempt_at: at,
+                sending_since: at,
+            };
+        });
+    }
+    /** Keeps a failure on the item. Never throws: the failure itself is what counts. */
+    async noteFailure(id, actor, error, at) {
         const kind = ncaFailureKind(error);
         const message = error?.message?.slice(0, 500) ?? String(error);
-        record.nca = record.nca ?? {};
-        record.nca.error = {
-            message,
-            permanent: kind !== "retry",
-            ...(kind === "uncertain" ? { uncertain: true } : {}),
-            ...(error?.name === "NcaLocalError" ? { local: true } : {}),
-            at,
-        };
-        await this.writeRecord(record);
-        await this.logAccess({ actor, action, id: record.id, detail: message.slice(0, 200) });
+        try {
+            await this.editNca(id, (nca) => ({
+                ...nca,
+                attempts: (nca.attempts ?? 0) + (nca.last_attempt_at === at ? 0 : 1),
+                last_attempt_at: at,
+                // Only its own mark: another process may be sending the item.
+                sending_since: nca.sending_since === at ? undefined : nca.sending_since,
+                error: {
+                    message,
+                    permanent: kind !== "retry",
+                    ...(kind === "uncertain" ? { uncertain: true } : {}),
+                    ...(error?.name === "NcaLocalError" ? { local: true } : {}),
+                    at,
+                },
+            }));
+            await this.logDone({ actor, action: "submit_nca_failed", id, detail: message.slice(0, 200) });
+        }
+        catch (storeError) {
+            console.error(`[FILE SCAN] quarantine: the failed report of ${id} (${message}) could not be noted: ${storeError.message}`);
+        }
+    }
+    /**
+     * A report that was being sent when the process ended, or whose result could
+     * not be written, becomes a failure that a person has to settle. True when
+     * it did now, so that somebody is told once.
+     */
+    async noteUnknownResult(id, actor) {
+        const since = (await this.readRecord(id)).nca?.sending_since;
+        if (!since || this.mayBeSending(since))
+            return false;
+        await this.noteFailure(id, actor, new Error(`it was being sent at ${since.slice(0, 16).replace("T", " ")} UTC, and how that ended is not known`), since);
+        return true;
+    }
+    /** Whether a report whose sending began then may still be under way. */
+    mayBeSending(since) {
+        return this.now().getTime() - Date.parse(since) < SENDING_MS;
+    }
+    refuseWhileSending(since) {
+        if (since && this.mayBeSending(since))
+            throw new Error(`A report of it is being sent since ${since}. Look again in ${SENDING_MS / 60000} minutes`);
+    }
+    /**
+     * Nobody sends an item while a report of it is under way, and without a
+     * person it is not sent again: the last time it may have reached the NCA.
+     */
+    async refuseUnknownResult(record, actor) {
+        this.refuseWhileSending(record.nca?.sending_since);
+        if (!actor.startsWith("system:"))
+            return;
+        if (record.nca?.error?.uncertain)
+            throw new Error(`The last report may have reached the NCA (${record.nca.error.message}). ${CHECK_PORTAL}`);
+        if (!record.nca?.sending_since)
+            return;
+        await this.noteUnknownResult(record.id, actor);
+        throw new Error(`A report was being sent at ${record.nca.sending_since}, and how that ended is not known. It may have reached the NCA`);
+    }
+    /**
+     * What is written once the NCA has a report. A failure here must name the
+     * reference, and must not lead to the report being sent again.
+     */
+    async recordSent({ id, reference, actor, at }, work) {
+        try {
+            return await work();
+        }
+        catch (cause) {
+            const error = new Error(`The NCA has the report of ${id} as ${reference}, but that could not be recorded (${cause.message}). Record the reference by hand`);
+            console.error(`[FILE SCAN] quarantine: ${error.message}`);
+            await this.noteFailure(id, actor, error, at);
+            throw error;
+        }
     }
     /**
      * Report one item to the NCA. `withoutFile`: send an initial report without
@@ -974,37 +1115,37 @@ export class Quarantine {
             throw new Error(`Cannot be reported from here: ${record.incomplete}`);
         if (withoutFile !== undefined && !withoutFile.trim())
             throw new Error("Give the reason the file is not sent");
+        await this.refuseUnknownResult(record, actor);
         const at = this.now().toISOString();
-        record.nca = { ...record.nca, attempts: (record.nca?.attempts ?? 0) + 1, last_attempt_at: at };
         let result;
         let built;
         try {
             built = await beforeSending(async () => {
                 const others = this.relatedMatches(record, await this.allRecords());
-                return this.build(id, record, config, app, { withoutFile: withoutFile?.trim(), others });
+                const ready = await this.build(id, record, config, app, { withoutFile: withoutFile?.trim(), others });
+                await this.startSending(id, at);
+                return ready;
             });
             result = await submitReferral(config, built.payload, built.files);
         }
         catch (error) {
-            await this.noteFailure(record, actor, "submit_nca_failed", error, at);
+            await this.noteFailure(id, actor, error, at);
             throw error;
         }
-        const { payload, fields, files } = built;
-        record.nca.error = undefined;
-        await this.writeRecord(record);
-        await this.logDone({ actor, action: "submit_nca", id, detail: result.referralFriendlyID });
-        let reported = await this.recordReport(id, {
-            reference: result.referralFriendlyID,
-            reportedAt: at,
-            submitted: { via: "api", payload, fields, files: files.map((f) => ({ name: f.name, type: f.type, bytes: f.bytes.length })) },
-            viaApi: { referral_id: result.referralID, report_id: result.reportID },
-        }, actor);
-        await this.markIncluded(built.included, id, result.referralFriendlyID, at, actor);
-        if (withoutFile) {
-            reported.report.file_not_sent = withoutFile.trim();
-            await this.writeRecord(reported);
-            reported = await this.readRecord(id);
-        }
+        const { payload, fields, files, included } = built;
+        const reference = result.referralFriendlyID;
+        const reported = await this.recordSent({ id, reference, actor, at }, async () => {
+            const recorded = await this.recordReport(id, {
+                reference,
+                reportedAt: at,
+                submitted: { via: "api", payload, fields, files: files.map((f) => ({ name: f.name, type: f.type, bytes: f.bytes.length })) },
+                viaApi: { referral_id: result.referralID, report_id: result.reportID },
+                fileNotSent: withoutFile?.trim(),
+            }, actor);
+            await this.logDone({ actor, action: "submit_nca", id, detail: reference });
+            return recorded;
+        });
+        await this.markIncluded(included, id, reference, at, actor);
         return { record: reported, result };
     }
     /**
@@ -1032,6 +1173,7 @@ export class Quarantine {
         const report = record.report;
         if (!report)
             throw new Error("Not reported yet: send the report first");
+        await this.refuseUnknownResult(record, actor);
         const others = this.relatedMatches(record, await this.allRecords());
         const resend = !!(report.media_missing || report.file_not_sent);
         const why = report.media_missing
@@ -1061,46 +1203,51 @@ export class Quarantine {
             }));
             if (!built.files.some((f) => f.name !== "quark-report.json"))
                 throw new NcaLocalError("there is no stored file to send");
+            await beforeSending(() => this.startSending(id, at));
             result = await submitReferral(config, built.payload, built.files);
         }
         catch (error) {
-            await this.noteFailure(record, actor, "submit_nca_failed", error, at);
+            await this.noteFailure(id, actor, error, at);
             throw error;
         }
-        const fresh = await this.readRecord(id);
-        fresh.nca = { ...fresh.nca, error: undefined };
-        fresh.supplementary = [
-            ...(fresh.supplementary ?? []),
-            { reference: result.referralFriendlyID, reported_at: at, reason: why, referral_id: result.referralID },
-        ];
-        if (fresh.report) {
-            delete fresh.report.media_missing;
-            delete fresh.report.file_not_sent;
-        }
-        fresh.expires_at = later(fresh.expires_at, addDays(at, RETENTION_DAYS));
-        await this.writeRecord(fresh);
-        const keptPlain = await this.getSealed(`references/${id}`);
-        if (keptPlain) {
-            const kept = JSON.parse(keptPlain.toString("utf8"));
-            kept.supplementary = [...(kept.supplementary ?? []), result.referralFriendlyID];
-            kept.expires_at = later(kept.expires_at, addDays(at, REFERENCE_RETENTION_DAYS));
-            await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
-        }
-        await this.putSealed(`items/${id}/submitted-${fresh.supplementary.length}`, Buffer.from(JSON.stringify({
-            reference: result.referralFriendlyID,
-            reported_at: at,
-            supplements: report.reference,
-            report: { via: "api", payload: built.payload, fields: built.fields, files: built.files.map((f) => ({ name: f.name, type: f.type, bytes: f.bytes.length })) },
-        })));
-        await this.markIncluded(built.included, id, result.referralFriendlyID, at, actor);
-        await this.logDone({ actor, action: "submit_nca_supplementary", id, detail: `${result.referralFriendlyID} supplements ${report.reference}` });
+        const reference = result.referralFriendlyID;
+        const fresh = await this.recordSent({ id, reference, actor, at }, async () => {
+            const fresh = await this.readRecord(id);
+            fresh.nca = { ...fresh.nca, error: undefined, sending_since: undefined };
+            fresh.supplementary = [
+                ...(fresh.supplementary ?? []),
+                { reference: result.referralFriendlyID, reported_at: at, reason: why, referral_id: result.referralID },
+            ];
+            if (fresh.report) {
+                delete fresh.report.media_missing;
+                delete fresh.report.file_not_sent;
+            }
+            fresh.expires_at = later(fresh.expires_at, addDays(at, RETENTION_DAYS));
+            await this.writeRecord(fresh);
+            const keptPlain = await this.getSealed(`references/${id}`);
+            if (keptPlain) {
+                const kept = JSON.parse(keptPlain.toString("utf8"));
+                kept.supplementary = [...(kept.supplementary ?? []), result.referralFriendlyID];
+                kept.expires_at = later(kept.expires_at, addDays(at, REFERENCE_RETENTION_DAYS));
+                await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
+            }
+            await this.putSealed(`items/${id}/submitted-${fresh.supplementary.length}`, Buffer.from(JSON.stringify({
+                reference: result.referralFriendlyID,
+                reported_at: at,
+                supplements: report.reference,
+                report: { via: "api", payload: built.payload, fields: built.fields, files: built.files.map((f) => ({ name: f.name, type: f.type, bytes: f.bytes.length })) },
+            })));
+            await this.logDone({ actor, action: "submit_nca_supplementary", id, detail: `${result.referralFriendlyID} supplements ${report.reference}` });
+            return fresh;
+        });
+        await this.markIncluded(built.included, id, reference, at, actor);
         return { record: fresh, result };
     }
     /**
      * Record the NCA's reference for a submitted report. The item is then kept
      * at least a year from the report date, and the reference five years.
      */
-    async recordReport(id, { reference, reportedAt, submitted, viaApi, }, actor) {
+    async recordReport(id, { reference, reportedAt, submitted, viaApi, fileNotSent, }, actor) {
         const cleanReference = reference.trim();
         if (!cleanReference || cleanReference.length > 200)
             throw new Error("The reference must be 1 to 200 characters");
@@ -1115,7 +1262,10 @@ export class Quarantine {
             recorded_by: actor,
             recorded_at: this.now().toISOString(),
             ...(viaApi ? { via_api: viaApi } : {}),
+            ...(fileNotSent ? { file_not_sent: fileNotSent } : {}),
         };
+        if (record.nca)
+            record.nca = { ...record.nca, error: undefined, sending_since: undefined };
         record.expires_at = later(record.expires_at, addDays(reportedIso, RETENTION_DAYS));
         const kept = {
             id,

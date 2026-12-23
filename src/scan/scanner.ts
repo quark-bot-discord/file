@@ -364,6 +364,12 @@ export class Scanner {
   quarantine?: Quarantine;
   maxBytes: number;
   failClosed: boolean;
+  /**
+   * Set when this process cannot check at all, e.g. `no_credentials`: every
+   * image gets it as its reason, unread. Not even an image that passed the
+   * check when it was stored is handed out then, unless `failClosed` is off.
+   */
+  unavailable?: string;
   onDetection?: (detection: Detection) => void;
   onQuarantined?: (id: string, detection: Detection) => void;
   alertWebhook?: string;
@@ -404,6 +410,7 @@ export class Scanner {
     maxWaitMs = 20_000,
     readTimeoutMs = 30_000,
     failClosed = true,
+    unavailable,
     onDetection,
     onQuarantined,
     alertWebhook,
@@ -439,6 +446,8 @@ export class Scanner {
      * lets it through.
      */
     failClosed?: boolean;
+    /** Why this process cannot check any image, if so. */
+    unavailable?: string;
     onDetection?: (detection: Detection) => void;
     /**
      * Called once a match is in quarantine, e.g. to have the website add
@@ -468,6 +477,7 @@ export class Scanner {
     this.maxWaitMs = maxWaitMs;
     this.readTimeoutMs = readTimeoutMs;
     this.failClosed = failClosed;
+    this.unavailable = unavailable;
     this.onDetection = onDetection;
     this.onQuarantined = onQuarantined;
     this.alertWebhook = alertWebhook;
@@ -484,6 +494,7 @@ export class Scanner {
   private async verdictOn(file: Buffer): Promise<Verdict> {
     if (!isHashableImage(file))
       return { status: "skipped", reason: "not_image" };
+    if (this.unavailable) return { status: "error", reason: this.unavailable };
 
     let pdq: PdqFrames;
     try {
@@ -627,6 +638,8 @@ export class Scanner {
     }
     if (!isHashableImage(head))
       return unread({ status: "skipped", reason: "not_image" });
+    if (this.unavailable)
+      return unread({ status: "error", reason: this.unavailable });
     if (size > this.maxBytes)
       return unread({ status: "error", reason: "too_large" });
 

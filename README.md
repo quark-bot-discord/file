@@ -3,7 +3,7 @@
 
 ## Checking images against known illegal material
 
-Off unless a matcher is configured. When on, every image is checked twice:
+Every image is checked twice, or withheld when the credentials are missing:
 before it is stored (`downloadFile`) and again before it is handed back
 (`fetchFile`), because the database of known material grows in between.
 
@@ -15,6 +15,7 @@ the matcher.
 |---|---|---|
 | Match | Nothing is stored except an empty marker object. Reported. Throws `FileWithheld`. | Not returned. Reported. Throws `FileWithheld`. The stored copy is marked as withheld at once, and replaced by the empty marker (under the names of both plans) when the quarantine has the file. |
 | Could not be checked (matcher or hasher down, busy, image too large or undecodable) | Stored, without a "clear" mark | Throws `FileWithheld("unchecked")` unless the file was marked clear when stored. `FILE_SCAN_FAIL_MODE=open` returns it instead. |
+| No credentials (`FILE_SCAN_FAIL_MODE` not `open`) | Stored, without a "clear" mark | Throws `FileWithheld("unchecked")` for every image, also one marked clear before. |
 | Clear | Stored, marked clear | Returned |
 | Not an image | Stored | Returned |
 
@@ -54,10 +55,10 @@ or whatever else the matcher classified it as) and `stage` (`store` or
 
 | Variable | |
 |---|---|
-| `ARACHNID_SHIELD_USERNAME`, `ARACHNID_SHIELD_PASSWORD` | Turns checking on. Credentials for [Project Arachnid Shield](https://shield.projectarachnid.com/). |
+| `ARACHNID_SHIELD_USERNAME`, `ARACHNID_SHIELD_PASSWORD` | Credentials for [Project Arachnid Shield](https://shield.projectarachnid.com/). Missing: no image is handed out (below). |
 | `ARACHNID_SHIELD_URL` | Other address for the service. Default `https://shield.projectarachnid.com/`. Must be https; plain http only for this machine. With any other address every lookup fails. |
 | `FILE_SCAN_ALERT_WEBHOOK` | Discord webhook that gets one message per detection: identifiers and hashes, never the file or a link to it. Further messages come only when the file was not put in quarantine at the first try. Missing: an error at the start. |
-| `FILE_SCAN_FAIL_MODE` | `closed` (default) or `open`, which is logged as an error at the start. |
+| `FILE_SCAN_FAIL_MODE` | `closed` (default) or `open`: images that could not be checked are handed out, and with no credentials all images are. Logged as an error at the start. Tests and local development without credentials set it. |
 | `FILE_SCAN_MAX_BYTES` | Largest image read into memory to be checked. Default 33554432 (32 MiB). |
 | `FILE_SCAN_CONCURRENCY` | Images decoded at once. Default 2. One decode may use up to about 150 MB. |
 | `FILE_SCAN_MAX_FRAMES` | Pictures of one file checked: the frames of an animated GIF, WebP or PNG, the pages of a TIFF, the pictures of an AVIF. Default 32. |
@@ -82,8 +83,13 @@ pass a last argument to `downloadFile` and `fetchFile`, for example
 To use another matching service, implement `Matcher` (`lookup(hash)` returning
 a match or null) and pass `new Scanner({ matcher })`.
 
-With no credentials, `scannerFromEnv` logs `[FILE SCAN] NOT WORKING: no
-credentials` once and nothing is checked.
+With no credentials, the start logs `[FILE SCAN] NOT WORKING: no credentials`
+as an error, and a `FileStorage` stores images unmarked and hands none out.
+Other files are as before. Only `FILE_SCAN_FAIL_MODE=open` hands images out
+unchecked, and the line at the start says so. `scannerFromEnv` returns
+`undefined` then: a caller that uses it directly must refuse images itself, or
+use `scannerWithoutCredentials`, whose every check is an error. `scanner: null`
+switches the check off in code, for a process that hands no user's file out.
 
 ### What the host does
 
@@ -145,6 +151,24 @@ before). It may have been reported, or be on hold.
 Whoever keeps something elsewhere for each item (the website's register) must
 leave what it has for that id as it is: neither overwrite it with the blank nor
 take the item for deleted.
+
+A report that is about to go to the NCA is noted on the item first
+(`nca.sending_since`). If the process ends during the send, or the result
+cannot be written, that note stays: `system:` actors do not send the item
+again, because the NCA may have it. `noteUnknownResult(id, actor)` makes it a
+failure for a person to settle once it is 10 minutes old, and returns true that
+one time, so that the host can alert.
+
+An item that a report of the same attachment covers gets an object
+`covered-by`, so that this holds when the reported item is damaged later. The
+item's own record is not written for it.
+
+The same file can be here twice, as `csam` and under another category. The
+other item is not CSEA content by its category, but its file is.
+`csamTwin(item, items)` names the csam item, and `deleteUnreported` refuses the
+other one. A host that clears items of other categories after a time leaves out
+those with a twin, and clears nothing in a round in which an item is
+`unreadable`: that one could be the twin.
 
 `reportFields(id)` gives the report's fields (Schedule 1, "where available"),
 and `exportContent(id)` the file sealed under a one-off key, opened with

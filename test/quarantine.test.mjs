@@ -947,9 +947,15 @@ test("an item that becomes unreadable still covers the other item of the same fi
     quarantine.put({ detection: detection({ attachment_id }), content: Buffer.from("file"), subject: {} });
   const [first, twin] = [await put("5"), await put("5")].sort();
   const other = await put("6");
+  const covers = () => accessActions(client).filter((action) => action === "mark_covered").length;
+  await quarantine.list("system:auto-report");
+  assert.equal(covers(), 0, "the first one is not reported yet");
+  await quarantine.recordReport(first, { reference: "NCA-1", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1");
+  const before = client.objects.get(`items/${twin}/record`);
   await quarantine.list("system:auto-report");
   await quarantine.list("system:auto-report");
-  assert.equal(accessActions(client).filter((action) => action === "mark_covered").length, 1);
+  assert.equal(covers(), 1);
+  assert.equal(client.objects.get(`items/${twin}/record`), before, "the record is not written");
   client.objects.set(`items/${first}/record`, Buffer.from("not sealed"));
   let items;
   await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
@@ -965,13 +971,187 @@ test("an item that becomes unreadable still covers the other item of the same fi
 
 test("a cover that cannot be noted does not stop the list", async () => {
   const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
-  for (let i = 0; i < 2; i++)
-    await quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
-  refusing(client).refused = (name) => name.endsWith("/record");
+  const put = () =>
+    quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
+  const [first] = [await put(), await put()].sort();
+  await quarantine.recordReport(first, { reference: "NCA-1", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1");
+  refusing(client).refused = (name) => name.endsWith("/covered-by");
   let items;
   const errors = await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
   assert.equal(items.length, 2);
   assert.match(errors[0], /could not note that .* covers/);
+});
+
+/** One csam item, ready to be reported, and an NCA that answers with NCA-1. */
+async function reportable(clock = { t: Date.parse("2026-11-05T10:00:00Z") }) {
+  const { client, quarantine } = storeAt(clock);
+  const id = await quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
+  let sends = 0;
+  let during = async () => {};
+  const config = {
+    ...NCA,
+    fetchImpl: async () => {
+      sends++;
+      await during();
+      return new Response(JSON.stringify({ referralID: "r", referralFriendlyID: "NCA-1", reportID: 1 }), { status: 200 });
+    },
+  };
+  return {
+    clock, client, quarantine, id, config,
+    sends: () => sends,
+    during: (work) => (during = work),
+    item: async () => (await quarantine.list("admin:1")).find((i) => i.id === id),
+  };
+}
+
+test("NCA: a process that ends during the send leaves a mark, and the report is not sent again without a person", async () => {
+  const r = await reportable();
+  let ended;
+  const sending = new Promise((resolve) => r.during(() => (resolve(), new Promise((_, reject) => (ended = reject)))));
+  const lost = r.quarantine.submitToNca(r.id, "system:auto-report", r.config);
+  lost.catch(() => {});
+  await sending;
+  const item = await r.item();
+  assert.equal(item.nca.sending_since, "2026-11-05T10:00:00.000Z");
+  assert.match(r.quarantine.autoReportBlocker(item), /being sent at 2026-11-05 10:00 UTC.*may have reached the NCA.*Previously submitted reports/);
+  for (const actor of ["system:auto-report", "admin:1"])
+    await assert.rejects(r.quarantine.submitToNca(r.id, actor, r.config), /is being sent since/);
+  assert.equal((await r.item()).nca.sending_since, "2026-11-05T10:00:00.000Z");
+  assert.equal(await r.quarantine.noteUnknownResult(r.id, "system:auto-report"), false, "it may still be under way");
+
+  r.clock.t += 11 * 60 * 1000;
+  assert.equal(await r.quarantine.noteUnknownResult(r.id, "system:auto-report"), true);
+  assert.equal(await r.quarantine.noteUnknownResult(r.id, "system:auto-report"), false, "said once");
+  const { error, sending_since, attempts } = (await r.item()).nca;
+  assert.deepEqual([error.uncertain, error.permanent, sending_since, attempts], [true, true, undefined, 1]);
+  assert.match(r.quarantine.autoReportBlocker(await r.item()), /may have reached the NCA/);
+  await assert.rejects(r.quarantine.submitToNca(r.id, "system:auto-report", r.config), /may have reached the NCA/);
+  assert.equal(r.sends(), 1);
+
+  // A person looked at the portal, and it is not there.
+  r.during(async () => {});
+  const { record } = await r.quarantine.submitToNca(r.id, "admin:1", r.config);
+  assert.equal(record.report.reference, "NCA-1");
+  assert.deepEqual([record.nca.error, record.nca.sending_since], [undefined, undefined]);
+  ended(new Error("over"));
+});
+
+test("NCA: a result that cannot be written names the reference, and the report is not sent again", async () => {
+  const r = await reportable();
+  const rule = refusing(r.client);
+  r.during(async () => (rule.refused = () => true));
+  const errors = await errorsOf(() =>
+    assert.rejects(
+      r.quarantine.submitToNca(r.id, "system:auto-report", r.config),
+      /has the report of .* as NCA-1, but that could not be recorded/,
+    ),
+  );
+  assert.ok(errors.some((line) => line.includes("NCA-1")));
+  rule.refused = () => false;
+  assert.match(r.quarantine.autoReportBlocker(await r.item()), /may have reached the NCA/);
+  r.clock.t += 11 * 60 * 1000;
+  await assert.rejects(r.quarantine.submitToNca(r.id, "system:auto-report", r.config), /may have reached/);
+  assert.equal(r.sends(), 1);
+  const record = await r.quarantine.recordReport(r.id, { reference: "NCA-1", reportedAt: "2026-11-05T09:59:00Z" }, "admin:1");
+  assert.equal(record.nca.sending_since, undefined);
+  assert.equal(r.quarantine.autoReportBlocker(record), "already reported");
+});
+
+test("NCA: when only the write of the report fails, the item keeps the reference it could not record", async () => {
+  const r = await reportable();
+  refusing(r.client).refused = (name) => name.endsWith("/submitted");
+  await errorsOf(() => assert.rejects(r.quarantine.submitToNca(r.id, "system:auto-report", r.config), /NCA-1/));
+  assert.match(r.quarantine.autoReportBlocker(await r.item()), /may have reached the NCA \(The NCA has the report of .* as NCA-1/);
+});
+
+test("NCA: a mark that cannot be written stops the send, which is tried again", async () => {
+  const r = await reportable();
+  const rule = refusing(r.client);
+  rule.refused = (name) => name.endsWith("/record");
+  await errorsOf(() => assert.rejects(r.quarantine.submitToNca(r.id, "system:auto-report", r.config), /away/));
+  rule.refused = () => false;
+  assert.equal(r.sends(), 0);
+  assert.equal(r.quarantine.autoReportBlocker(await r.item()), null);
+});
+
+test("NCA: a hold set while the report is sent stays, whether it is received or refused", async () => {
+  for (const refused of [false, true]) {
+    const r = await reportable();
+    r.during(async () => {
+      await r.quarantine.setHold(r.id, "case 7", "admin:1");
+      if (refused) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    });
+    await r.quarantine.submitToNca(r.id, "system:auto-report", r.config).catch(() => {});
+    const item = await r.item();
+    assert.equal(item.hold.reason, "case 7");
+    assert.equal(item.nca.sending_since, undefined);
+    assert.equal(!!item.report, !refused);
+    if (refused) assert.deepEqual([item.nca.error.permanent, item.nca.attempts], [false, 1]);
+  }
+});
+
+test("NCA: a supplementary report is not sent twice either, and a failed access log entry leaves its reference in the log", async () => {
+  const r = await reportable();
+  await r.quarantine.submitToNca(r.id, "admin:1", r.config, {}, { withoutFile: "the NCA refused it" });
+  assert.equal((await r.item()).report.file_not_sent, "the NCA refused it");
+  const rule = refusing(r.client);
+  r.during(async () => (rule.refused = () => true));
+  await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "system:auto-report", r.config), /NCA-1/));
+  rule.refused = () => false;
+  r.during(async () => {});
+  r.clock.t += 11 * 60 * 1000;
+  await assert.rejects(r.quarantine.submitSupplementary(r.id, "system:auto-report", r.config), /may have reached/);
+  assert.equal(r.sends(), 2);
+  assert.equal((await r.item()).nca.error.uncertain, true);
+
+  rule.refused = (name) => name.startsWith("access/");
+  const errors = await errorsOf(() => r.quarantine.submitSupplementary(r.id, "admin:1", r.config));
+  assert.ok(errors.some((line) => /submit_nca_supplementary of .* NCA-1 supplements NCA-1/.test(line)), errors.join("\n"));
+});
+
+test("NCA: a part that can never be opened needs a person; a store that fails for a moment does not", async () => {
+  const r = await reportable();
+  const { send } = r.client;
+  r.client.send = async (command) => {
+    if (command.constructor.name === "GetObjectCommand" && command.input.Key.endsWith("/content"))
+      throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    return send(command);
+  };
+  await assert.rejects(r.quarantine.submitToNca(r.id, "system:auto-report", r.config), /hang up/);
+  assert.equal(r.quarantine.autoReportBlocker(await r.item()), null);
+  r.client.send = send;
+  await r.quarantine.addRelevantData(r.id, "website", { logs: [] }, "system:website");
+  r.client.objects.set(`items/${r.id}/relevant/website`, Buffer.from("not sealed"));
+  await assert.rejects(r.quarantine.submitToNca(r.id, "system:auto-report", r.config), /cannot be opened/);
+  assert.match(r.quarantine.autoReportBlocker(await r.item()), /^not sent: a part of the item cannot be opened/);
+  assert.equal(r.sends(), 0);
+});
+
+test("the copy of a csam file under the other category is kept with it, not cleared as no CSEA content", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const put = (category, attachment_id) =>
+    quarantine.put({ detection: detection({ category, attachment_id }), content: Buffer.from("file"), subject: {} });
+  const copy = await put("harmful-abusive-material", "5");
+  const other = await put("harmful-abusive-material", "6");
+  const unknown = await put("harmful-abusive-material");
+  const csam = await put("csam", "5");
+  const items = await quarantine.list("admin:1");
+  const item = (id) => items.find((i) => i.id === id);
+  assert.equal(quarantine.csamTwin(item(copy), items).id, csam);
+  assert.equal(quarantine.csamTwin(item(csam), items), undefined);
+  assert.equal(quarantine.autoReportBlocker(item(copy), items), `same file as ${csam}, which is csam`);
+  assert.match(quarantine.autoReportBlocker(item(other), items), /^classified/);
+  for (const actor of ["system:safety-auto", "admin:1"])
+    await assert.rejects(quarantine.deleteUnreported(copy, "not CSEA", actor), new RegExp(csam));
+  await quarantine.deleteUnreported(other, "not CSEA", "system:safety-auto");
+
+  // With a record that cannot be read, it is not known whose copy an item is.
+  client.objects.set(`items/${csam}/record`, Buffer.from("not sealed"));
+  await errorsOf(async () => {
+    await assert.rejects(quarantine.deleteUnreported(copy, "not CSEA", "system:safety-auto"), /cannot be read/);
+    await quarantine.deleteUnreported(unknown, "a drawing", "admin:1");
+  });
+  assert.ok(client.objects.has(`items/${copy}/content`));
 });
 
 test("a file kept first in the other category is not a further match of its own report", () => {

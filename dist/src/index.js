@@ -9,8 +9,7 @@ import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
 import { within } from "./util/within.js";
-import { FileWithheld, Scanner, scannerFromEnv } from "./scan/index.js";
-import { count } from "./scan/counts.js";
+import { FileWithheld, Scanner, scannerFromEnv, scannerWithoutCredentials, } from "./scan/index.js";
 import https from "https";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 const httpsAgent = new https.Agent({
@@ -110,13 +109,13 @@ export default class FileStorage {
         this.wait = sleep;
         /** Longest wait for one answer of the store about a file that matched. */
         this.storeTimeoutMs = 30000;
-        /** Nothing is checked for want of credentials: said in the counts. */
-        this.noCredentials = false;
         /** Object names of matched files, and their category. */
         this.withheldNames = new Map();
         this.downloadIp = downloadIp;
-        this.scanner = scanner === null ? undefined : (scanner ?? scannerFromEnv());
-        this.noCredentials = scanner !== null && !this.scanner;
+        this.scanner =
+            scanner === null
+                ? undefined
+                : (scanner ?? scannerFromEnv() ?? scannerWithoutCredentials());
         this.encryptionSecret =
             encryptionSecret || process.env.FILE_ENCRYPTION_SECRET || undefined;
         const s3Files = new S3Client({
@@ -326,8 +325,6 @@ export default class FileStorage {
                 const stored = await upload;
                 if (scan.verdict?.status === "error")
                     scanner?.noteUnchecked(scan.verdict.reason, "store", "stored");
-                else
-                    this.noteNoCredentials("store", "stored");
                 if (scan.verdict?.status === "clear")
                     this.withheldNames.delete(fileName);
                 return stored;
@@ -438,7 +435,6 @@ export default class FileStorage {
          */
         if (!scanner) {
             await primeStream(stream);
-            this.noteNoCredentials("reupload", "returned");
             return {
                 stream,
                 size: raw.ContentLength,
@@ -480,7 +476,7 @@ export default class FileStorage {
         }
         if (verdict.status === "error") {
             const passed = raw.Metadata?.[SCAN_METADATA] === "clear";
-            if (scanner.failClosed && !passed) {
+            if (scanner.failClosed && (!passed || scanner.unavailable)) {
                 drop();
                 scanner.noteUnchecked(verdict.reason);
                 throw new FileWithheld("unchecked", "reupload");
@@ -499,10 +495,6 @@ export default class FileStorage {
      */
     planNames(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration) {
         return [quark_premium, !quark_premium].map((premium) => this.getFileName(attachment_id, channel_id, guild_id, premium, key, extendedExpiration));
-    }
-    noteNoCredentials(stage, outcome) {
-        if (this.noCredentials && !this.scanner)
-            count("unchecked", { stage, outcome, reason: "no_credentials" });
     }
     /**
      * A file matched: report it, and see to it that no stored copy of it is

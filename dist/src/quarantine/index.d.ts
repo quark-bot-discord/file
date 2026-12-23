@@ -147,6 +147,11 @@ export interface QuarantineRecord {
         attempts?: number;
         last_attempt_at?: string;
         /**
+         * Written before a report is sent and taken away with its result. Still
+         * there: how the sending ended is not known, so the NCA may have it.
+         */
+        sending_since?: string;
+        /**
          * The last failure. `permanent`: not tried again automatically, because
          * the NCA refused it or because it may have been received (`uncertain`).
          */
@@ -157,7 +162,10 @@ export interface QuarantineRecord {
             local?: boolean;
             at: string;
         };
-        /** Another report already covers this file (same attachment). */
+        /**
+         * The item whose report covers this file (same attachment). Kept as an
+         * object of its own, `items/<id>/covered-by`, and filled in when read.
+         */
         covered_by?: string;
     };
 }
@@ -352,7 +360,7 @@ export declare class Quarantine {
      */
     put(input: PutInput): Promise<string>;
     private readRecord;
-    /** Every item's id, whether its record is there, and the size of its file. */
+    /** Every item's id, which parts are there, and the size of its file. */
     private items;
     /**
      * Every record, newest first. In place of one that was never written (after
@@ -397,7 +405,8 @@ export declare class Quarantine {
      * stored for it goes; the access log keeps who deleted it, when and why.
      *
      * Refused for an item already reported (regulation 8 keeps it a year from
-     * the report) and for one on legal hold.
+     * the report), for one on legal hold, and for one whose file is also here as
+     * csam (`csamTwin`): that one decides about the file.
      */
     deleteUnreported(id: string, reason: string, actor: string): Promise<void>;
     private writeRecord;
@@ -537,8 +546,19 @@ export declare class Quarantine {
      * record cannot be opened any more covers what it was seen to cover before.
      */
     private coveredBy;
-    /** Writes on each item which other one covers it, when that is first seen. */
+    /**
+     * The csam item of the same attachment, for an item of another category: the
+     * same file, classified twice. That file is CSEA content whatever this item
+     * says, so this one is not cleared as if it were not.
+     */
+    csamTwin(record: QuarantineSummary, others: QuarantineSummary[]): QuarantineSummary | undefined;
+    /**
+     * Notes for each item which report covers it, when that is first seen, so
+     * that it holds if the reported item's record is damaged later. In an object
+     * of its own: the item's record may be changed by somebody at this moment.
+     */
     private noteCovered;
+    private coverOf;
     /**
      * Report one item to the NCA through the API: the fields, a JSON document
      * with everything else held, and the file itself, sent from here. The
@@ -565,7 +585,38 @@ export declare class Quarantine {
     private build;
     /** Mark matches as sent with a report: kept a year from it, never cleared. */
     private markIncluded;
+    /**
+     * Changes what an item says about its reporting. Read again just before, so
+     * that a hold or a priority set in the meantime stays.
+     */
+    private editNca;
+    /**
+     * Says on the item that a report is about to go out, before it does. Should
+     * this process end, or the store fail, before the result is written, the
+     * next round knows that the NCA may have it.
+     */
+    private startSending;
+    /** Keeps a failure on the item. Never throws: the failure itself is what counts. */
     private noteFailure;
+    /**
+     * A report that was being sent when the process ended, or whose result could
+     * not be written, becomes a failure that a person has to settle. True when
+     * it did now, so that somebody is told once.
+     */
+    noteUnknownResult(id: string, actor: string): Promise<boolean>;
+    /** Whether a report whose sending began then may still be under way. */
+    private mayBeSending;
+    private refuseWhileSending;
+    /**
+     * Nobody sends an item while a report of it is under way, and without a
+     * person it is not sent again: the last time it may have reached the NCA.
+     */
+    private refuseUnknownResult;
+    /**
+     * What is written once the NCA has a report. A failure here must name the
+     * reference, and must not lead to the report being sent again.
+     */
+    private recordSent;
     /**
      * Report one item to the NCA. `withoutFile`: send an initial report without
      * the file, giving the reason (SI 2026/268 reg. 6(5)); the file follows in
@@ -599,7 +650,7 @@ export declare class Quarantine {
      * Record the NCA's reference for a submitted report. The item is then kept
      * at least a year from the report date, and the reference five years.
      */
-    recordReport(id: string, { reference, reportedAt, submitted, viaApi, }: {
+    recordReport(id: string, { reference, reportedAt, submitted, viaApi, fileNotSent, }: {
         reference: string;
         reportedAt: string;
         /** The report as submitted; the fields as they stand when not given. */
@@ -608,6 +659,8 @@ export declare class Quarantine {
             referral_id: string;
             report_id?: number;
         };
+        /** Why it was sent without the file, if so. */
+        fileNotSent?: string;
     }, actor: string): Promise<QuarantineRecord>;
     /** Report references still kept, including those whose item has gone. */
     references(actor: string): Promise<QuarantineReference[]>;
