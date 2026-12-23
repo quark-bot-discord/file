@@ -325,3 +325,66 @@ test("a match stands when the hasher is lost at a later frame", async () => {
     reason: "hasher_unavailable",
   });
 });
+
+test("a file with too much in it to look through is not clear", async () => {
+  const still = await raw(pattern(1)).png().toBuffer();
+  const many = Buffer.concat(
+    Array(100_001).fill(chunk("teSt", Buffer.alloc(0))),
+  );
+  const png = Buffer.concat([still.subarray(0, 33), many, still.subarray(33)]);
+  assert.equal((await check(png)).status, "error");
+
+  const avif = await raw(pattern(1)).avif().toBuffer();
+  const box = Buffer.from([0, 0, 0, 8, ...Buffer.from("free")]);
+  const few = Buffer.concat([avif, ...Array(10).fill(box)]);
+  assert.equal((await check(few)).status, "clear");
+  const boxes = Buffer.concat([avif, ...Array(1000).fill(box)]);
+  assert.equal((await check(boxes)).status, "error");
+});
+
+/** A TIFF of blank pages, each a few bytes for each row (CCITT group 4). */
+function blankTiff(pages, side) {
+  const rows = Buffer.alloc(side / 8, 0xff);
+  const ifdBytes = 2 + 9 * 12 + 4;
+  const out = [
+    Buffer.from([0x49, 0x49, 42, 0, 8 + rows.length, 0, 0, 0]),
+    rows,
+  ];
+  out[0].writeUInt32LE(8 + rows.length, 4);
+  for (let page = 0; page < pages; page++) {
+    const at = 8 + rows.length + page * ifdBytes;
+    const ifd = Buffer.alloc(ifdBytes);
+    ifd.writeUInt16LE(9, 0);
+    // Width, height, bits, compression, white is 0, offset, samples, rows, bytes.
+    [
+      [256, side],
+      [257, side],
+      [258, 1],
+      [259, 4],
+      [262, 0],
+      [273, 8],
+      [277, 1],
+      [278, side],
+      [279, rows.length],
+    ].forEach(([tag, value], i) => {
+      ifd.writeUInt16LE(tag, 2 + i * 12);
+      ifd.writeUInt16LE(4, 4 + i * 12);
+      ifd.writeUInt32LE(1, 6 + i * 12);
+      ifd.writeUInt32LE(value, 10 + i * 12);
+    });
+    ifd.writeUInt32LE(page + 1 < pages ? at + ifdBytes : 0, ifdBytes - 4);
+    out.push(ifd);
+  }
+  return Buffer.concat(out);
+}
+
+test("the pages of one TIFF have one limit together", async () => {
+  assert.deepEqual(await check(blankTiff(2, 800)), {
+    status: "skipped",
+    reason: "featureless",
+  });
+  const { frames, total, problem } = await pdqHashFrames(blankTiff(4, 12_000));
+  assert.equal(total, 4);
+  assert.equal(frames.length, 2);
+  assert.ok(problem instanceof TooManyPixels);
+});

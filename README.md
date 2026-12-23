@@ -18,14 +18,22 @@ the matcher.
 | Clear | Stored, marked clear | Returned |
 | Not an image | Stored | Returned |
 
-A match in one picture of a file counts whatever happened to the others. With
-no match, a file of which any picture could not be checked is not "clear".
+A match in one picture of a file counts whatever happened to the others. When
+pictures match in different categories, `csam` names the file, whatever the
+order, and every match is in the record (`matches`; a caller that builds the
+detection from a verdict passes it on). With no match, a file of which any picture could not be checked is not "clear".
 
 A match is made known before anything that can fail: the log line, the count
 and the alert come first, then the marker and the quarantine. A file that the
 quarantine did not take is tried again for 12 hours (at most 50 files and 64
-MiB at once; a stored file is read again rather than held). When it is given
-up, a later copy of the file is taken in. The file stays withheld throughout.
+MiB wait, one is tried at a time; a stored file is read again rather than
+held). When it is given up, a later copy of the file is taken in. The file
+stays withheld throughout.
+
+The file does not wait for `relevantData`. What is not ready at once is added
+to the item when it comes, as the part `at-match`, and a report has it where it
+always was. The item is not reported automatically for 5 minutes meanwhile. A
+read that fails is tried again.
 
 `FileWithheld` has `reason` (`csam`, `harmful-abusive-material`, `unchecked`,
 or whatever else the matcher classified it as) and `stage` (`store` or
@@ -87,7 +95,8 @@ await fileStorage.settled(waitMs); // or scanner.settled(waitMs)
 ```
 
 It waits for the alerts, the quarantine and the stored copies of the matches
-found so far, tries once more what is waiting for another try, and resolves
+found so far, tries once more what is waiting for another try (one file after
+the other, so give it the time there is), and resolves
 with the number of matches whose file is not in quarantine.
 
 For its metrics, once they are ready:
@@ -101,6 +110,7 @@ onScanCount((name, labels, value) => counters[name].add(value, labels));
 |---|---|
 | `checks` | `stage`, `result` (`clear`, `match`, `skipped`, `error`), `reason` (`busy`, `too_large`, `too_many_pixels`, `undecodable`, `hasher_unavailable`, `matcher_unavailable`, `featureless`) |
 | `unchecked` | `stage`, `outcome` (`stored`, `withheld`, `returned`, `returned_checked_before`), `reason` (as above, or `no_credentials`) |
+| `partly` | `stage`: clear, with only some of its many frames checked (`FILE_SCAN_MAX_FRAMES`) |
 | `matches` | `stage`, `source`, `category`, `repeat` |
 | `evidence` | `result` (`kept`, `waiting`, `lost`, `no_quarantine`) |
 | `alerts` | `result` (`delivered`, `failed`, `no_webhook`) |
@@ -128,6 +138,12 @@ relevant data from the two weeks before) into a `Quarantine`:
 A file whose record was never written (the process ended between the two) is
 listed after a day with `incomplete` set, and deleted after a year like the
 others. The alert that names its id says where it was found.
+
+An item whose record cannot be read is in `list()` too, as a blank with
+`unreadable` set to the reason. It may have been reported, or be on hold.
+Whoever keeps something elsewhere for each item (the website's register) must
+leave what it has for that id as it is: neither overwrite it with the blank nor
+take the item for deleted.
 
 `reportFields(id)` gives the report's fields (Schedule 1, "where available"),
 and `exportContent(id)` the file sealed under a one-off key, opened with

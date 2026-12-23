@@ -1,9 +1,4 @@
-/** sharp or the hash worker could not be loaded: no image can be hashed at all. */
-export declare class HasherUnavailable extends Error {
-}
-/** Decoding the image would take more memory than one check is allowed. */
-export declare class TooManyPixels extends Error {
-}
+export { HasherUnavailable, TooManyPixels } from "./errors.js";
 export interface PdqResult {
     /** 32 bytes in the order Meta's tools print them (most significant first). */
     hash: Buffer;

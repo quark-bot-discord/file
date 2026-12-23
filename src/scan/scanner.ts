@@ -7,6 +7,7 @@ import {
 } from "./pdq.js";
 import type { PdqFrames, PdqResult } from "./pdq.js";
 import type { Quarantine, QuarantineSubject } from "../quarantine/index.js";
+import { within } from "../util/within.js";
 import { count } from "./counts.js";
 import { isHashableImage, SNIFF_BYTES } from "./sniff.js";
 import type { ScanStage } from "./withheld.js";
@@ -20,6 +21,17 @@ export interface Match {
   reference?: string;
   /** The matcher's answer for this hash, as it gave it: the basis for a report. */
   details?: unknown;
+}
+
+/** One picture of a file that matched. */
+export interface FrameMatch {
+  frame?: number;
+  /** Base64 PDQ hash of the picture. */
+  pdq: string;
+  category: string;
+  match_type: string | null;
+  reference?: string;
+  match_details?: unknown;
 }
 
 /** A service that answers "is this hash known?". It is only ever given a hash. */
@@ -47,6 +59,11 @@ export type Verdict =
       frame?: number;
       hashes?: string[];
       frames?: { total: number; checked: number };
+      /**
+       * Every picture that matched, when there is more than one. The verdict
+       * itself is the most serious: `csam` before any other category.
+       */
+      matches?: FrameMatch[];
     } & Match)
   /** Nothing to check: not an image, or an image with no features to hash. */
   | { status: "skipped"; reason: string }
@@ -77,6 +94,8 @@ export interface Detection {
   reference?: string;
   /** The matcher's answer, as it gave it. Kept in quarantine, not alerted. */
   match_details?: unknown;
+  /** Every picture of the file that matched, when there is more than one. */
+  matches?: FrameMatch[];
   guild_id: string;
   channel_id?: string;
   attachment_id?: string;
@@ -138,11 +157,18 @@ interface OpenMatch {
   evidence: Omit<DetectionEvidence, "content">;
   /** Undefined between tries when `evidence.reload` can read it again. */
   content?: Buffer;
-  relevant?: { data?: unknown; error?: string; bytes: number };
+  /** The read of the relevant data, under way or done. Forgotten if it fails. */
+  relevant?: Promise<RelevantData>;
+  relevantBytes: number;
   since: number;
   tries: number;
-  /** Set while it waits for another try. */
-  timer?: NodeJS.Timeout;
+  /** Between two tries. */
+  waiting: boolean;
+}
+
+interface RelevantData {
+  data?: unknown;
+  error?: string;
 }
 
 /** A 1x1 PNG. */
@@ -162,7 +188,16 @@ const KEEP_TRYING_MS = 12 * 60 * 60 * 1000;
 /** Matches waiting for another try at once, and the bytes held for them. */
 const MAX_WAITING_MATCHES = 50;
 const MAX_WAITING_BYTES = 64 * 1024 * 1024;
-const RELEVANT_DATA_MS = 30_000;
+/** One read of the stored copy, and one write to the quarantine. */
+const RELOAD_MS = 60_000;
+const PUT_MS = 5 * 60 * 1000;
+/** How long a report waits for relevant data that was not ready at the match. */
+const RELEVANT_DATA_MS = 5 * 60 * 1000;
+/** How long `report` waits for the alert to be delivered. */
+const ALERT_WAIT_MS = 10_000;
+/** Longest pause taken from the alert webhook's `Retry-After`. */
+const MAX_RETRY_AFTER_MS = 5 * 60 * 1000;
+const MAX_PAUSES = 10;
 
 /** Meta's guidance: a PDQ hash with quality under 50 says nothing useful. */
 const MIN_QUALITY = 50;
@@ -310,9 +345,12 @@ function placeOf(id: string | undefined, d: Detection): string {
   });
 }
 
+/** The category that must be reported, whatever else is in the file. */
+const CSAM = "csam";
+
 /** The matcher's word for it, if it is one of those known today. */
 const categoryLabel = (category: string) =>
-  category === "csam" || category === "harmful-abusive-material"
+  category === CSAM || category === "harmful-abusive-material"
     ? category
     : "other";
 
@@ -336,12 +374,18 @@ export class Scanner {
   private cache = new Map<string, { verdict: Verdict; expires: number }>();
   /** Matches with nothing left to do for their file, and the item if kept. */
   private finished = new Map<string, { id?: string }>();
-  /** Matches somebody has been told of. */
+  /** Matches somebody has been told of, or is being told of. */
   private alerted = new Set<string>();
   /** Matches being reported at this moment. */
   private reporting = new Set<string>();
   private open = new Map<string, OpenMatch>();
   private work = new Set<Promise<unknown>>();
+  /** What `later` holds back, by the function that starts it now. */
+  private planned = new Set<() => void>();
+  /** The last of the tries that follow each other. */
+  private turn: Promise<unknown> = Promise.resolve();
+  /** The last alert: they are posted one after the other. */
+  private posting: Promise<unknown> = Promise.resolve();
   private complaints = new Map<string, { at: number; more: number }>();
 
   constructor({
@@ -457,15 +501,36 @@ export class Scanner {
         `MATCHER UNAVAILABLE: ${(unanswered.reason as Error).message}`,
       );
 
-    // A match stands, whatever became of the other frames.
-    for (const answer of answers) {
-      if (answer.status !== "fulfilled" || answer.value.status !== "match")
-        continue;
-      const verdict = answer.value;
-      const frame = usable.find(
-        (f) => f.hash.toString("base64") === verdict.hash,
-      )?.frame;
-      return { ...verdict, frame, hashes, frames };
+    // A match stands, whatever became of the other frames, and the most
+    // serious one names the file, whichever picture it is in.
+    const found = answers.flatMap((answer) =>
+      answer.status === "fulfilled" && answer.value.status === "match"
+        ? [answer.value]
+        : [],
+    );
+    if (found.length > 0) {
+      const matches = found.map(
+        (match): FrameMatch => ({
+          frame: usable.find((f) => f.hash.toString("base64") === match.hash)
+            ?.frame,
+          pdq: match.hash,
+          category: match.category,
+          match_type: match.matchType,
+          reference: match.reference,
+          match_details: match.details,
+        }),
+      );
+      const worst = Math.max(
+        0,
+        matches.findIndex(({ category }) => category === CSAM),
+      );
+      return {
+        ...found[worst],
+        frame: matches[worst].frame,
+        hashes,
+        frames,
+        ...(matches.length > 1 ? { matches } : {}),
+      };
     }
     if (unanswered) return { status: "error", reason: "matcher_unavailable" };
     if (pdq.problem) return this.notHashed(pdq.problem);
@@ -493,6 +558,9 @@ export class Scanner {
   private noted<V extends Verdict>(stage: ScanStage, verdict: V): V {
     if (verdict.status === "clear" || verdict.status === "match") {
       count("checks", { stage, result: verdict.status });
+      const { total, checked } = verdict.frames ?? { total: 1, checked: 1 };
+      if (verdict.status === "clear" && checked < total)
+        count("partly", { stage });
     } else if (verdict.reason !== "not_image") {
       const { status, reason } = verdict;
       count("checks", { stage, result: status, reason });
@@ -538,7 +606,12 @@ export class Scanner {
       stream,
     });
 
-    const { head, ended } = await peek(stream, SNIFF_BYTES);
+    const { head, ended } = await within(
+      this.readTimeoutMs,
+      "the start of the file",
+      peek(stream, SNIFF_BYTES),
+      (error) => stream.destroy(Object.assign(error, { retryable: true })),
+    );
     if (ended) {
       // Shorter than any image header, and used up by looking.
       return {
@@ -666,14 +739,34 @@ export class Scanner {
   }
 
   /**
+   * Starts something after `ms`, or as soon as `settled` is called, which is
+   * what keeps a process that is shutting down for it.
+   */
+  private later(ms: number, start: () => void) {
+    const now = () => {
+      clearTimeout(timer);
+      this.planned.delete(now);
+      start();
+    };
+    const timer = setTimeout(now, ms);
+    timer.unref();
+    this.planned.add(now);
+  }
+
+  /** The tries that follow a first one: one at a time, one file in memory. */
+  private inTurn(task: () => Promise<unknown>) {
+    this.turn = this.track(this.turn.then(task));
+  }
+
+  /**
    * For the host's shutdown: resolves when every match found so far has been
    * dealt with (the alert, the quarantine, the stored copy), or after
-   * `waitMs`. A file that waits for another try is tried now. Resolves with
-   * the number of matches whose file is not in quarantine, each logged.
+   * `waitMs`. The files that wait for another try are tried now, one after
+   * the other. Resolves with the number of matches whose file is not in
+   * quarantine, each logged.
    */
   async settled(waitMs?: number): Promise<number> {
-    for (const match of [...this.open.values()])
-      if (match.timer) void this.track(this.keep(match));
+    for (const now of [...this.planned]) now();
     let deadline: NodeJS.Timeout | undefined;
     const late = new Promise<void>((resolve) => {
       if (waitMs !== undefined) deadline = setTimeout(resolve, waitMs);
@@ -699,7 +792,8 @@ export class Scanner {
    * Resolves with the quarantine id, or undefined when nothing was kept (no
    * quarantine configured, a repeat, or the write failed: each logged). A
    * file the quarantine did not take is tried again for 12 hours, within
-   * limits; past them a later copy of it is taken in. Never rejects.
+   * limits; past them a later copy of it is taken in. Relevant data that is
+   * not ready at once is added to the item when it comes. Never rejects.
    */
   report(
     detection: Detection,
@@ -712,9 +806,19 @@ export class Scanner {
     detection: Detection,
     { content, ...evidence }: DetectionEvidence,
   ): Promise<string | undefined> {
-    const key = detection.attachment_id
+    const file = detection.attachment_id
       ? `${detection.guild_id}/${detection.channel_id}/${detection.attachment_id}`
       : `${detection.source}/${detection.guild_id}/${detection.user_id}/${detection.pdq}`;
+    // A file reported in another category is reported again when it turns out
+    // to be csam, and not the other way round.
+    const worst = `${file}/${CSAM}`;
+    const key =
+      detection.category === CSAM ||
+      this.finished.has(worst) ||
+      this.open.has(worst) ||
+      this.reporting.has(worst)
+        ? worst
+        : file;
     const before = this.finished.get(key);
     const repeat =
       this.reporting.has(key) ||
@@ -751,13 +855,20 @@ export class Scanner {
       } catch (error) {
         console.error("[FILE SCAN] onDetection failed", error);
       }
+      // Delivered or not, it is waited for no longer than this.
       const told = this.alerted.has(key)
         ? undefined
-        : this.alert(
-            key,
-            detection,
-            before?.id ? { id: before.id } : { id, problem },
-          );
+        : within(
+            ALERT_WAIT_MS,
+            "the alert",
+            this.track(
+              this.alert(
+                key,
+                detection,
+                before?.id ? { id: before.id } : { id, problem },
+              ),
+            ),
+          ).catch(() => {});
       if (before?.id) {
         await told;
         return undefined;
@@ -779,12 +890,15 @@ export class Scanner {
         detection,
         evidence,
         content,
+        relevantBytes: 0,
         since: Date.now(),
         tries: 0,
+        waiting: false,
       };
       content = undefined;
       this.open.set(key, match);
-      const [kept] = await Promise.all([this.keep(match), told]);
+      const kept = await this.keep(match);
+      await told;
       return kept;
     } finally {
       this.reporting.delete(key);
@@ -799,12 +913,19 @@ export class Scanner {
   /** One try to put a matched file in quarantine; plans the next if it fails. */
   private async keep(match: OpenMatch): Promise<string | undefined> {
     const { key, detection, evidence } = match;
-    clearTimeout(match.timer);
-    match.timer = undefined;
+    match.waiting = false;
     match.tries++;
     let id: string;
+    let relevant: RelevantData | undefined;
     try {
-      const content = match.content ?? (await evidence.reload?.());
+      const content =
+        match.content ??
+        (evidence.reload &&
+          (await within(
+            RELOAD_MS,
+            "reading the stored copy again",
+            evidence.reload(),
+          )));
       if (!content) {
         await this.notKept(
           match,
@@ -813,18 +934,32 @@ export class Scanner {
         );
         return undefined;
       }
-      match.relevant ??= await this.relevantData(evidence);
-      id = await (this.quarantine as Quarantine).put({
-        id: match.id,
-        detection,
-        content,
-        contentType: evidence.contentType,
-        fileName: evidence.fileName,
-        declaredBytes: evidence.declaredBytes,
-        subject: subjectOf(detection, evidence.subject, match.relevant.data),
-        relevantData: match.relevant.data,
-        relevantDataError: match.relevant.error,
-      });
+      // The file does not wait for the data: what is not there yet follows.
+      relevant = await Promise.race([
+        this.readRelevant(match),
+        new Promise<undefined>((resolve) =>
+          setImmediate(() => resolve(undefined)),
+        ),
+      ]);
+      id = await within(
+        PUT_MS,
+        "the quarantine write",
+        (this.quarantine as Quarantine).put({
+          id: match.id,
+          detection,
+          content,
+          contentType: evidence.contentType,
+          fileName: evidence.fileName,
+          declaredBytes: evidence.declaredBytes,
+          subject: subjectOf(detection, evidence.subject, relevant?.data),
+          relevantData: relevant?.data,
+          relevantDataError: relevant
+            ? relevant.error
+            : "not ready when the file was kept",
+          relevantDataWaitMs:
+            !relevant || relevant.error ? RELEVANT_DATA_MS : undefined,
+        }),
+      );
     } catch (error) {
       await this.notKept(
         match,
@@ -833,9 +968,11 @@ export class Scanner {
       return undefined;
     }
 
+    match.content = undefined;
     this.finish(key, { id });
     this.open.delete(key);
     count("evidence", { result: "kept" });
+    if (!relevant || relevant.error) void this.track(this.addLate(match, id));
     try {
       this.onQuarantined?.(id, detection);
     } catch (error) {
@@ -846,9 +983,11 @@ export class Scanner {
       console.warn(
         `[FILE SCAN] QUARANTINED after ${match.tries} tries ${placeOf(id, detection)}`,
       );
-      await this.say(
-        `Quarantined after ${match.tries} tries as \`${id}\`: prepare the NCA report from /admin/safety.`,
-        placeOf(id, detection),
+      void this.track(
+        this.say(
+          `Quarantined after ${match.tries} tries as \`${id}\`: prepare the NCA report from /admin/safety.`,
+          placeOf(id, detection),
+        ),
       );
     }
     return id;
@@ -867,24 +1006,59 @@ export class Scanner {
     }
   }
 
-  private async relevantData(evidence: OpenMatch["evidence"]) {
-    let timer: NodeJS.Timeout | undefined;
+  /** The read under way or done; a new one if there is none, or it failed. */
+  private readRelevant(match: OpenMatch): Promise<RelevantData> {
+    if (match.relevant) return match.relevant;
+    const read = (async () => {
+      try {
+        const data = await match.evidence.relevantData?.();
+        match.relevantBytes = data
+          ? Buffer.byteLength(JSON.stringify(data) ?? "")
+          : 0;
+        return { data };
+      } catch (error) {
+        return { error: (error as Error).message };
+      }
+    })();
+    match.relevant = read;
+    void read.then(({ error }: RelevantData) => {
+      if (error !== undefined) match.relevant = undefined;
+    });
+    return read;
+  }
+
+  /** Adds the relevant data to an item that was kept without it. */
+  private async addLate(match: OpenMatch, id: string, tries = 1) {
+    const read = this.readRelevant(match);
+    const got = await within(RELEVANT_DATA_MS, "", read).catch(() => undefined);
+    if (got?.error && tries < KEEP_WAITS_MS.length) {
+      this.later(
+        KEEP_WAITS_MS[tries - 1],
+        () => void this.track(this.addLate(match, id, tries + 1)),
+      );
+      return;
+    }
+    await this.addRelevant(id, got ?? { error: "not ready after 5 minutes" });
+    if (!got) void read.then((late) => this.track(this.addRelevant(id, late)));
+  }
+
+  private async addRelevant(id: string, read: RelevantData, tries = 1) {
     try {
-      const data = await Promise.race([
-        evidence.relevantData?.(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("not ready after 30 s")),
-            RELEVANT_DATA_MS,
-          );
-        }),
-      ]);
-      const bytes = data ? Buffer.byteLength(JSON.stringify(data) ?? "") : 0;
-      return { data, bytes };
+      await (this.quarantine as Quarantine).addRelevantData(
+        id,
+        "at-match",
+        read,
+        "system:scanner",
+      );
     } catch (error) {
-      return { error: (error as Error).message, bytes: 0 };
-    } finally {
-      clearTimeout(timer);
+      console.error(
+        `[FILE SCAN] the relevant data of item ${id} could not be added (try ${tries}): ${(error as Error).message}`,
+      );
+      if (tries < KEEP_WAITS_MS.length)
+        this.later(
+          KEEP_WAITS_MS[tries - 1],
+          () => void this.track(this.addRelevant(id, read, tries + 1)),
+        );
     }
   }
 
@@ -895,9 +1069,8 @@ export class Scanner {
     const item = id ? ` item \`${id}\`` : "";
     if (evidence.reload) match.content = undefined;
 
-    const waiting = [...this.open.values()].filter((m) => m.timer);
-    const size = (m: OpenMatch) =>
-      (m.content?.length ?? 0) + (m.relevant?.bytes ?? 0);
+    const waiting = [...this.open.values()].filter((m) => m.waiting);
+    const size = (m: OpenMatch) => (m.content?.length ?? 0) + m.relevantBytes;
     const held = waiting.reduce((sum, m) => sum + size(m), 0);
     const limit = Math.max(MAX_WAITING_BYTES, this.maxBytes);
     let why: string | undefined;
@@ -917,25 +1090,28 @@ export class Scanner {
       console.error(
         `[FILE SCAN] NOT QUARANTINED, given up (${why}): ${problem} ${place}`,
       );
-      await this.say(
-        `**NOT QUARANTINED**, given up (${why}):${item}: ${problem}. A later copy of the file is taken in.${!gone && evidence.reload && detection.object ? ` The stored copy, object \`${detection.object}\`, is withheld and stays until it expires.` : ""}`,
-        place,
+      void this.track(
+        this.say(
+          `**NOT QUARANTINED**, given up (${why}):${item}: ${problem}. A later copy of the file is taken in.${!gone && evidence.reload && detection.object ? ` The stored copy, object \`${detection.object}\`, is withheld and stays until it expires.` : ""}`,
+          place,
+        ),
       );
       return;
     }
 
     const wait = KEEP_WAITS_MS[Math.min(tries, KEEP_WAITS_MS.length) - 1];
-    match.timer = setTimeout(() => void this.track(this.keep(match)), wait);
-    // `settled` is what keeps a process that is shutting down for these.
-    match.timer.unref();
+    match.waiting = true;
+    this.later(wait, () => this.inTurn(() => this.keep(match)));
     console.error(
       `[FILE SCAN] NOT QUARANTINED yet, next try in ${wait / 1000} s: ${problem} ${place}`,
     );
     if (tries > 1) return;
     count("evidence", { result: "waiting" });
-    await this.say(
-      `**NOT QUARANTINED** yet:${item}: ${problem}. It is tried again for 12 hours; another message says how it ended.`,
-      place,
+    void this.track(
+      this.say(
+        `**NOT QUARANTINED** yet:${item}: ${problem}. It is tried again for 12 hours; another message says how it ended.`,
+        place,
+      ),
     );
   }
 
@@ -962,6 +1138,14 @@ export class Scanner {
     ].filter(Boolean);
     const lines = [
       `**${detection.stage === "upload" ? "Upload refused" : "File withheld"}: matched \`${detection.category}\`** (${detection.provider}, ${detection.match_type ?? "unknown"} match${detection.frame ? `, frame ${detection.frame}` : ""})`,
+      ...(detection.matches
+        ? [
+            `Pictures that matched: ${detection.matches.map((m) => `\`${m.category}\`${m.frame === undefined ? "" : ` (${m.frame})`}`).join(", ")}`.slice(
+              0,
+              300,
+            ),
+          ]
+        : []),
       `Stage: ${stage}`,
       where.join(" · "),
       ...Object.entries(detection.context ?? {}).map(
@@ -975,14 +1159,15 @@ export class Scanner {
       "Do not open the file. Follow the abuse and takedown procedure, section 4A.",
     ];
     const place = placeOf(id, detection);
+    if (this.alerted.size >= CACHE_ENTRIES) this.alerted.clear();
+    this.alerted.add(key);
     if (!this.alertWebhook) {
       count("alerts", { result: "no_webhook" });
       console.error(
         `[FILE SCAN] NO ALERT WEBHOOK (FILE_SCAN_ALERT_WEBHOOK) for ${place}`,
       );
-    } else if (!(await this.say(lines.join("\n"), place))) return;
-    if (this.alerted.size >= CACHE_ENTRIES) this.alerted.clear();
-    this.alerted.add(key);
+    } else if (!(await this.say(lines.join("\n"), place)))
+      this.alerted.delete(key);
   }
 
   /** Post to the alert webhook. False when it was not delivered; logged. */
@@ -1001,9 +1186,19 @@ export class Scanner {
     }
   }
 
-  private async post(webhook: string, content: string) {
+  /** One after the other, so that a pause the webhook asks for holds for all. */
+  private post(webhook: string, content: string): Promise<void> {
+    const posted = this.posting.then(() => this.postNow(webhook, content));
+    this.posting = posted.catch(() => {});
+    return posted;
+  }
+
+  private async postNow(webhook: string, content: string) {
     const body = JSON.stringify({ content, allowed_mentions: { parse: [] } });
-    for (let attempt = 1; ; attempt++) {
+    const pause = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms));
+    let pauses = 0;
+    for (let attempt = 1; ; ) {
       try {
         const res = await fetch(webhook, {
           method: "POST",
@@ -1012,11 +1207,17 @@ export class Scanner {
           signal: AbortSignal.timeout(10000),
         });
         if (res.ok) return;
+        // Told to wait: no failure, unless it goes on and on.
+        const after = Number(res.headers.get("retry-after"));
+        if (res.status === 429 && after > 0 && ++pauses <= MAX_PAUSES) {
+          await pause(Math.min(after * 1000, MAX_RETRY_AFTER_MS));
+          continue;
+        }
         throw new Error(`webhook answered ${res.status}`);
       } catch (error) {
         if (attempt === 3) throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+      await pause(2000 * attempt++);
     }
   }
 }

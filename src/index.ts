@@ -17,6 +17,7 @@ import { downloadFile as _downloadFile } from "./core/downloadFile.js";
 import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
+import { within } from "./util/within.js";
 import { FileWithheld, Scanner, scannerFromEnv } from "./scan/index.js";
 import { count } from "./scan/counts.js";
 import type { Detection, DetectionEvidence, Verdict } from "./scan/index.js";
@@ -79,10 +80,18 @@ const isMissing = (error: any) =>
   error?.name === "NoSuchKey" ||
   error?.$metadata?.httpStatusCode === 404;
 
-async function collect(stream: AsyncIterable<Buffer>): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks);
+/** The whole stream, or an error if it takes longer than `ms` to give it. */
+function collect(stream: Readable, ms: number): Promise<Buffer> {
+  return within(
+    ms,
+    "reading a stored file",
+    (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return Buffer.concat(chunks);
+    })(),
+    (error) => stream.destroy(error),
+  );
 }
 
 /** An error from the store: worth another try unless the request was refused. */
@@ -174,6 +183,8 @@ export default class FileStorage {
   uploadConnections: NodeHttpHandler;
   /** Every wait between tries goes through this. */
   wait: (ms: number) => Promise<void> = sleep;
+  /** Longest wait for one answer of the store about a file that matched. */
+  storeTimeoutMs = 30_000;
   /** Nothing is checked for want of credentials: said in the counts. */
   private noCredentials = false;
   /** Object names of matched files, and their category. */
@@ -629,8 +640,9 @@ export default class FileStorage {
       extendedExpiration,
     );
 
+    // An asset is read under the name in its row and no other.
     const { raw, fileName } = await this.fetchStored(
-      names,
+      key == null ? names : names.slice(0, 1),
       key == null && isRecentSnowflake(attachment_id),
     );
 
@@ -762,8 +774,7 @@ export default class FileStorage {
 
   /**
    * The names a file can be stored under. The name says which plan the server
-   * had when the file was saved; the plan it has now comes first. An asset is
-   * read under the name in its row and no other.
+   * had when the file was saved; the plan it has now comes first.
    */
   private planNames(
     attachment_id: string,
@@ -773,9 +784,7 @@ export default class FileStorage {
     key: string | null,
     extendedExpiration: boolean,
   ) {
-    const plans =
-      key == null ? [quark_premium, !quark_premium] : [quark_premium];
-    return plans.map((premium) =>
+    return [quark_premium, !quark_premium].map((premium) =>
       this.getFileName(
         attachment_id,
         channel_id,
@@ -854,6 +863,7 @@ export default class FileStorage {
       context,
       hashes: verdict.hashes,
       frames: verdict.frames,
+      matches: verdict.matches,
     };
     void scanner.report(detection, {
       ...evidence,
@@ -875,7 +885,9 @@ export default class FileStorage {
         ),
       ),
     );
-    await marked;
+    // The caller waits for a store that answers. One that does not is tried
+    // again without the caller, and this process withholds the file already.
+    await within(this.storeTimeoutMs, "marking", marked).catch(() => {});
   }
 
   /** Three tries, with the waits of a copy. */
@@ -910,16 +922,12 @@ export default class FileStorage {
       }
       if (stored.bytes !== 0) whole.push(name);
       if (stored.metadata[WITHHELD_METADATA]) continue;
-      const raw = await this.fetchFileRaw(
-        `${this.s3Url}${this.s3FileBucket}`,
-        name,
-      );
+      const raw = await this.readStored(name);
       const { [SCAN_METADATA]: _clear, ...kept } = raw.Metadata ?? {};
       await this.putMarker(
         name,
         category,
-        // @ts-ignore the Node body is a Readable
-        await collect(raw.Body),
+        await collect(raw.Body as unknown as Readable, this.storeTimeoutMs),
         kept,
       );
     }
@@ -933,7 +941,7 @@ export default class FileStorage {
   private async emptyStored(names: string[], category: string, asset: boolean) {
     for (const name of names)
       await this.withRetries(async () => {
-        if (asset) await this.deleteFile(name);
+        if (asset) await this.answer(this.deleteFile(name));
         else await this.putMarker(name, category);
       });
   }
@@ -944,13 +952,26 @@ export default class FileStorage {
     Body: Buffer | string = "",
     metadata: Record<string, string> = {},
   ) {
-    await this.s3Files.send(
-      new PutObjectCommand({
-        Bucket: `${this.s3Url}${this.s3FileBucket}`,
-        Key,
-        Body,
-        Metadata: { ...metadata, [WITHHELD_METADATA]: category },
-      }),
+    await this.answer(
+      this.s3Files.send(
+        new PutObjectCommand({
+          Bucket: `${this.s3Url}${this.s3FileBucket}`,
+          Key,
+          Body,
+          Metadata: { ...metadata, [WITHHELD_METADATA]: category },
+        }),
+      ),
+    );
+  }
+
+  /** The store's answer, or an error when it takes too long. */
+  private answer<T>(asked: Promise<T>): Promise<T> {
+    return within(this.storeTimeoutMs, "the store's answer", asked);
+  }
+
+  private readStored(name: string) {
+    return this.answer(
+      this.fetchFileRaw(`${this.s3Url}${this.s3FileBucket}`, name),
     );
   }
 
@@ -966,7 +987,7 @@ export default class FileStorage {
   ): Promise<Buffer | undefined> {
     let raw;
     try {
-      raw = await this.fetchFileRaw(`${this.s3Url}${this.s3FileBucket}`, name);
+      raw = await this.readStored(name);
     } catch (error) {
       if (isMissing(error)) return undefined;
       throw error;
@@ -983,8 +1004,15 @@ export default class FileStorage {
       raw.Body?.destroy?.();
       return undefined;
     }
-    // @ts-ignore this works
-    return collect(_fetchFile(raw.Body, key, iv) as Readable);
+    const body = raw.Body as unknown as Readable;
+    try {
+      return await collect(
+        _fetchFile(body, key, iv) as Readable,
+        this.storeTimeoutMs,
+      );
+    } finally {
+      body.destroy();
+    }
   }
 
   /**
@@ -1007,11 +1035,13 @@ export default class FileStorage {
     fileName: string,
   ): Promise<{ metadata: Record<string, string>; bytes?: number } | undefined> {
     try {
-      const head = await this.s3Files.send(
-        new HeadObjectCommand({
-          Bucket: `${this.s3Url}${this.s3FileBucket}`,
-          Key: fileName,
-        }),
+      const head = await this.answer(
+        this.s3Files.send(
+          new HeadObjectCommand({
+            Bucket: `${this.s3Url}${this.s3FileBucket}`,
+            Key: fileName,
+          }),
+        ),
       );
       return { metadata: head.Metadata ?? {}, bytes: head.ContentLength };
     } catch (error) {

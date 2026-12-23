@@ -6,10 +6,13 @@
  */
 import { crc32 } from "zlib";
 import type { Sharp, SharpOptions } from "sharp";
+import { TooManyPixels } from "./errors.js";
 
 type SharpFactory = (input: Buffer, options?: SharpOptions) => Sharp;
 
 const SIGNATURE_BYTES = 8;
+/** Looked at in a few milliseconds; a real file of 32 MiB has some thousands. */
+const MAX_CHUNKS = 100_000;
 /** Chunks before the picture data that decide how its bytes are read. */
 const SHARED = new Set([
   "PLTE",
@@ -48,7 +51,10 @@ export interface Apng {
   alpha: boolean;
 }
 
-/** The frames of a PNG, or undefined when it is an ordinary one. */
+/**
+ * The frames of a PNG, or undefined when it is an ordinary one. Throws when it
+ * has too many chunks to look through.
+ */
 export function readApng(image: Buffer): Apng | undefined {
   let header: Buffer | undefined;
   const shared: Buffer[] = [];
@@ -57,7 +63,10 @@ export function readApng(image: Buffer): Apng | undefined {
   let still = false;
   let stillIsFrame = false;
 
+  let chunks = 0;
   for (let at = SIGNATURE_BYTES; at + 8 <= image.length; ) {
+    if (++chunks > MAX_CHUNKS)
+      throw new TooManyPixels(`png, over ${MAX_CHUNKS} chunks`);
     const type = image.toString("latin1", at + 4, at + 8);
     // The last chunk of a file that was cut short has what is left of it.
     const data = image.subarray(at + 8, at + 8 + image.readUInt32BE(at));
@@ -126,6 +135,17 @@ function pngOf({ header, shared }: Apng, frame: Frame): Buffer {
   ]);
 }
 
+/** A copy of one frame's area of the canvas. */
+function areaOf(canvas: Buffer, across: number, frame: Frame): Buffer {
+  const row = frame.width * 4;
+  const area = Buffer.allocUnsafe(row * frame.height);
+  for (let y = 0; y < frame.height; y++) {
+    const at = ((frame.y + y) * across + frame.x) * 4;
+    canvas.copy(area, y * row, at, at + row);
+  }
+  return area;
+}
+
 /** Write one frame over its area of the canvas, or clear that area. */
 function setArea(canvas: Buffer, across: number, frame: Frame, from?: Buffer) {
   const row = frame.width * 4;
@@ -137,7 +157,7 @@ function setArea(canvas: Buffer, across: number, frame: Frame, from?: Buffer) {
 }
 
 /** What reading one frame costs beyond its pixels, in pixels. */
-const FRAME_OVERHEAD = 20_000;
+const FRAME_OVERHEAD = 40_000;
 
 /**
  * The canvas (red, green, blue, alpha) after each frame, in order; valid until
@@ -154,7 +174,7 @@ export async function* composeApng(
   const overhead =
     FRAME_OVERHEAD + shared.reduce((sum, { length }) => sum + length, 0);
   let left = maxPixels;
-  let canvas = Buffer.alloc(width * height * 4);
+  const canvas = Buffer.alloc(width * height * 4);
   for (const frame of frames) {
     left -= frame.width * frame.height + overhead;
     if (left < 0) return;
@@ -167,24 +187,30 @@ export async function* composeApng(
       yield { canvas, error };
       continue;
     }
-    const before = frame.dispose === 2 ? Buffer.from(canvas) : undefined;
-    if (frame.blend === 1 && apng.alpha)
-      canvas = await sharp(canvas, { raw: { width, height, channels: 4 } })
-        .composite([
-          {
-            input: data,
-            raw: { width: frame.width, height: frame.height, channels: 4 },
-            left: frame.x,
-            top: frame.y,
-          },
-        ])
-        .raw()
-        .toBuffer();
-    else setArea(canvas, width, frame, data);
+    const under =
+      frame.dispose === 2 || (frame.blend === 1 && apng.alpha)
+        ? areaOf(canvas, width, frame)
+        : undefined;
+    const raw = {
+      width: frame.width,
+      height: frame.height,
+      channels: 4,
+    } as const;
+    setArea(
+      canvas,
+      width,
+      frame,
+      under && frame.blend === 1 && apng.alpha
+        ? await sharp(under, { raw })
+            .composite([{ input: data, raw }])
+            .raw()
+            .toBuffer()
+        : data,
+    );
 
     yield { canvas, error };
 
-    if (before) canvas = before;
+    if (frame.dispose === 2) setArea(canvas, width, frame, under);
     else if (frame.dispose === 1) setArea(canvas, width, frame);
   }
 }

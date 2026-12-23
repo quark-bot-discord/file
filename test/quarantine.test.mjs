@@ -52,7 +52,7 @@ function memoryBucket() {
         return {
           Contents: [...objects.keys()]
             .filter((key) => key.startsWith(input.Prefix))
-            .map((Key) => ({ Key })),
+            .map((Key) => ({ Key, Size: objects.get(Key).length })),
           IsTruncated: false,
         };
       }
@@ -876,6 +876,119 @@ test("a second try of a write completes the item and never replaces a record tha
   assert.equal(await quarantine.put(input), id);
   assert.equal((await quarantine.get(id, "admin:1")).priority.level, "other");
   await assert.rejects(quarantine.put({ ...input, id: "../x" }), QuarantineNotFound);
+});
+
+test("the list does not read a file whose record is missing, and has a blank for a record it cannot read", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const put = (extra) =>
+    quarantine.put({ detection: detection(extra), content: Buffer.from("file"), subject: {} });
+  const whole = await put();
+  clock.t += 1000;
+  const torn = await put();
+  clock.t += 1000;
+  const bare = await put();
+  client.objects.set(`items/${torn}/record`, Buffer.from("not sealed"));
+  client.objects.delete(`items/${bare}/record`);
+  clock.t += 2 * DAY;
+  const read = [];
+  const { send } = client;
+  client.send = (command) => {
+    if (command.constructor.name === "GetObjectCommand") read.push(command.input.Key);
+    return send(command);
+  };
+  let items;
+  const errors = await errorsOf(async () => (items = await quarantine.list("admin:1")));
+  assert.deepEqual(items.map((i) => i.id), [bare, torn, whole]);
+  assert.match(items[0].incomplete, /never written/);
+  assert.match(items[1].unreadable, /Not a sealed/);
+  assert.deepEqual(items.map((i) => i.content.bytes), [4, 4, 4]);
+  assert.equal(items[1].detected_at, "2026-11-05T10:00:01.000Z");
+  assert.equal(items[2].unreadable ?? items[2].incomplete, undefined);
+  assert.ok(!read.some((name) => name.endsWith("/content")));
+  assert.equal(errors.length, 1);
+  assert.match(quarantine.autoReportBlocker(items[1], items), /cannot be read/);
+  // The others are still reported, also with a reference that cannot be read.
+  client.objects.set("references/0", Buffer.from("not sealed"));
+  const fetchImpl = async () =>
+    new Response(JSON.stringify({ referralID: "r", referralFriendlyID: "NCA-2", reportID: 1 }), { status: 200 });
+  await errorsOf(async () => {
+    const { record } = await quarantine.submitToNca(whole, "admin:1", { ...NCA, fetchImpl });
+    assert.equal(record.report.reference, "NCA-2");
+  });
+});
+
+test("a hold set between two tries of a write does not lose who, where and the hashes", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const rule = refusing(client);
+  rule.refused = (name) => name.endsWith("/record");
+  const id = quarantine.newId();
+  const input = {
+    id,
+    detection: detection(),
+    content: Buffer.from("file"),
+    subject: { user_id: "254307281023172608", username: "someone" },
+  };
+  await assert.rejects(quarantine.put(input), /away/);
+  rule.refused = () => false;
+  const held = await quarantine.setHold(id, "case 7", "admin:1");
+  assert.match(held.incomplete, /never written/);
+  assert.equal(await quarantine.put(input), id);
+  const item = await quarantine.get(id, "admin:1");
+  assert.equal(item.incomplete, undefined);
+  assert.equal(item.hold.reason, "case 7");
+  assert.equal(item.subject.username, "someone");
+  assert.equal(item.detection.pdq, detection().pdq);
+  assert.equal(item.detected_at, "2026-11-05T10:00:00.000Z");
+});
+
+test("relevant data that came late is reported as the data at the match, and is waited for", async () => {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { quarantine } = storeAt(clock);
+  const put = () =>
+    quarantine.put({
+      detection: detection(),
+      content: Buffer.from("file"),
+      subject: {},
+      relevantDataError: "not ready when the file was kept",
+      relevantDataWaitMs: 300_000,
+    });
+  const [id, failed] = [await put(), await put()];
+  const item = await quarantine.get(id, "admin:1");
+  assert.match(quarantine.autoReportBlocker(item), /waiting for the user's data \(until 10:05 UTC\)/);
+  const data = { guild: { name: "A server" }, posted_as: "as an ordinary message by the account" };
+  await quarantine.addRelevantData(id, "at-match", { data }, "system:scanner");
+  await quarantine.addRelevantData(id, "website", { logs: 1 }, "system:website");
+  await quarantine.addRelevantData(failed, "at-match", { error: "the cache is away" }, "system:scanner");
+  clock.t += 300_000;
+  assert.equal(quarantine.autoReportBlocker(item), null);
+  const fields = await quarantine.reportFields(id, "admin:1");
+  assert.deepEqual(fields["7_relevant_data_two_weeks"], {
+    at_match: data,
+    at_match_error: null,
+    added_since: { website: { logs: 1 } },
+  });
+  assert.equal(fields["6_when_and_where"].discord_server_name, "A server");
+  assert.ok(!fields.not_available.some((line) => line.startsWith("Server name")));
+  const without = await quarantine.reportFields(failed, "admin:1");
+  assert.equal(without["7_relevant_data_two_weeks"].at_match_error, "the cache is away");
+});
+
+test("a csam match is not covered by an earlier match of the same file that is not reported", () => {
+  const { quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const item = (id, category, at) => ({
+    id,
+    detected_at: at,
+    subject: { attachment_id: "5" },
+    detection: detection({ category }),
+  });
+  const harmful = item("a", "harmful-abusive-material", "2026-11-05T09:00:00.000Z");
+  const csam = item("b", "csam", "2026-11-05T09:30:00.000Z");
+  const later = item("c", "csam", "2026-11-05T09:40:00.000Z");
+  const all = [harmful, csam, later];
+  assert.equal(quarantine.autoReportBlocker(csam, all), null);
+  assert.equal(quarantine.autoReportBlocker(later, all), "same file as b");
 });
 
 test("NCA: a report that went out is recorded even when the access log cannot be written", async () => {

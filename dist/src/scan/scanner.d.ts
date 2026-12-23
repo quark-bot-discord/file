@@ -12,6 +12,16 @@ export interface Match {
     /** The matcher's answer for this hash, as it gave it: the basis for a report. */
     details?: unknown;
 }
+/** One picture of a file that matched. */
+export interface FrameMatch {
+    frame?: number;
+    /** Base64 PDQ hash of the picture. */
+    pdq: string;
+    category: string;
+    match_type: string | null;
+    reference?: string;
+    match_details?: unknown;
+}
 /** A service that answers "is this hash known?". It is only ever given a hash. */
 export interface Matcher {
     name: string;
@@ -40,6 +50,11 @@ export type Verdict = {
         total: number;
         checked: number;
     };
+    /**
+     * Every picture that matched, when there is more than one. The verdict
+     * itself is the most serious: `csam` before any other category.
+     */
+    matches?: FrameMatch[];
 } & Match)
 /** Nothing to check: not an image, or an image with no features to hash. */
  | {
@@ -78,6 +93,8 @@ export interface Detection {
     reference?: string;
     /** The matcher's answer, as it gave it. Kept in quarantine, not alerted. */
     match_details?: unknown;
+    /** Every picture of the file that matched, when there is more than one. */
+    matches?: FrameMatch[];
     guild_id: string;
     channel_id?: string;
     attachment_id?: string;
@@ -143,12 +160,18 @@ export declare class Scanner {
     private cache;
     /** Matches with nothing left to do for their file, and the item if kept. */
     private finished;
-    /** Matches somebody has been told of. */
+    /** Matches somebody has been told of, or is being told of. */
     private alerted;
     /** Matches being reported at this moment. */
     private reporting;
     private open;
     private work;
+    /** What `later` holds back, by the function that starts it now. */
+    private planned;
+    /** The last of the tries that follow each other. */
+    private turn;
+    /** The last alert: they are posted one after the other. */
+    private posting;
     private complaints;
     constructor({ matcher, hasher, frameHasher, maxFrames, quarantine, maxBytes, concurrency, maxWaiting, maxWaitMs, readTimeoutMs, failClosed, onDetection, onQuarantined, alertWebhook, }: {
         matcher: Matcher;
@@ -233,10 +256,18 @@ export declare class Scanner {
     /** Something `settled` waits for. */
     track<T>(work: Promise<T>): Promise<T>;
     /**
+     * Starts something after `ms`, or as soon as `settled` is called, which is
+     * what keeps a process that is shutting down for it.
+     */
+    private later;
+    /** The tries that follow a first one: one at a time, one file in memory. */
+    private inTurn;
+    /**
      * For the host's shutdown: resolves when every match found so far has been
      * dealt with (the alert, the quarantine, the stored copy), or after
-     * `waitMs`. A file that waits for another try is tried now. Resolves with
-     * the number of matches whose file is not in quarantine, each logged.
+     * `waitMs`. The files that wait for another try are tried now, one after
+     * the other. Resolves with the number of matches whose file is not in
+     * quarantine, each logged.
      */
     settled(waitMs?: number): Promise<number>;
     /**
@@ -248,7 +279,8 @@ export declare class Scanner {
      * Resolves with the quarantine id, or undefined when nothing was kept (no
      * quarantine configured, a repeat, or the write failed: each logged). A
      * file the quarantine did not take is tried again for 12 hours, within
-     * limits; past them a later copy of it is taken in. Never rejects.
+     * limits; past them a later copy of it is taken in. Relevant data that is
+     * not ready at once is added to the item when it comes. Never rejects.
      */
     report(detection: Detection, evidence?: DetectionEvidence): Promise<string | undefined>;
     private handleMatch;
@@ -256,11 +288,17 @@ export declare class Scanner {
     /** One try to put a matched file in quarantine; plans the next if it fails. */
     private keep;
     private afterKept;
-    private relevantData;
+    /** The read under way or done; a new one if there is none, or it failed. */
+    private readRelevant;
+    /** Adds the relevant data to an item that was kept without it. */
+    private addLate;
+    private addRelevant;
     /** A try failed: wait for the next one, or give the file up. */
     private notKept;
     private alert;
     /** Post to the alert webhook. False when it was not delivered; logged. */
     private say;
+    /** One after the other, so that a pause the webhook asks for holds for all. */
     private post;
+    private postNow;
 }

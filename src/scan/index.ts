@@ -9,6 +9,7 @@ export { Scanner } from "./scanner.js";
 export type {
   Detection,
   DetectionEvidence,
+  FrameMatch,
   Match,
   Matcher,
   Verdict,

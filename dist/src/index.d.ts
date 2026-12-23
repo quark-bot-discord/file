@@ -24,6 +24,8 @@ export default class FileStorage {
     uploadConnections: NodeHttpHandler;
     /** Every wait between tries goes through this. */
     wait: (ms: number) => Promise<void>;
+    /** Longest wait for one answer of the store about a file that matched. */
+    storeTimeoutMs: number;
     /** Nothing is checked for want of credentials: said in the counts. */
     private noCredentials;
     /** Object names of matched files, and their category. */
@@ -105,8 +107,7 @@ export default class FileStorage {
     }>;
     /**
      * The names a file can be stored under. The name says which plan the server
-     * had when the file was saved; the plan it has now comes first. An asset is
-     * read under the name in its row and no other.
+     * had when the file was saved; the plan it has now comes first.
      */
     private planNames;
     private noteNoCredentials;
@@ -134,6 +135,9 @@ export default class FileStorage {
      */
     private emptyStored;
     private putMarker;
+    /** The store's answer, or an error when it takes too long. */
+    private answer;
+    private readStored;
     /** The original bytes of a stored file, for the quarantine only. */
     private readAgain;
     /**

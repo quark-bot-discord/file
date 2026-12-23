@@ -8,6 +8,7 @@ import { downloadFile as _downloadFile } from "./core/downloadFile.js";
 import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
+import { within } from "./util/within.js";
 import { FileWithheld, Scanner, scannerFromEnv } from "./scan/index.js";
 import { count } from "./scan/counts.js";
 import https from "https";
@@ -62,11 +63,14 @@ function isExpiredLink(url) {
 const isMissing = (error) => error?.name === "NotFound" ||
     error?.name === "NoSuchKey" ||
     error?.$metadata?.httpStatusCode === 404;
-async function collect(stream) {
-    const chunks = [];
-    for await (const chunk of stream)
-        chunks.push(Buffer.from(chunk));
-    return Buffer.concat(chunks);
+/** The whole stream, or an error if it takes longer than `ms` to give it. */
+function collect(stream, ms) {
+    return within(ms, "reading a stored file", (async () => {
+        const chunks = [];
+        for await (const chunk of stream)
+            chunks.push(Buffer.from(chunk));
+        return Buffer.concat(chunks);
+    })(), (error) => stream.destroy(error));
 }
 /** An error from the store: worth another try unless the request was refused. */
 function fromStore(error) {
@@ -104,6 +108,8 @@ export default class FileStorage {
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }) {
         /** Every wait between tries goes through this. */
         this.wait = sleep;
+        /** Longest wait for one answer of the store about a file that matched. */
+        this.storeTimeoutMs = 30000;
         /** Nothing is checked for want of credentials: said in the counts. */
         this.noCredentials = false;
         /** Object names of matched files, and their category. */
@@ -382,7 +388,8 @@ export default class FileStorage {
     /** As for downloadFile. */
     evidence) {
         const names = this.planNames(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration);
-        const { raw, fileName } = await this.fetchStored(names, key == null && isRecentSnowflake(attachment_id));
+        // An asset is read under the name in its row and no other.
+        const { raw, fileName } = await this.fetchStored(key == null ? names : names.slice(0, 1), key == null && isRecentSnowflake(attachment_id));
         // It matched before. Honoured even with no scanner configured. A marker
         // is empty; a file that is still there is one the quarantine did not have
         // when it was last looked at, so it is checked, and reported, once more.
@@ -488,12 +495,10 @@ export default class FileStorage {
     }
     /**
      * The names a file can be stored under. The name says which plan the server
-     * had when the file was saved; the plan it has now comes first. An asset is
-     * read under the name in its row and no other.
+     * had when the file was saved; the plan it has now comes first.
      */
     planNames(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration) {
-        const plans = key == null ? [quark_premium, !quark_premium] : [quark_premium];
-        return plans.map((premium) => this.getFileName(attachment_id, channel_id, guild_id, premium, key, extendedExpiration));
+        return [quark_premium, !quark_premium].map((premium) => this.getFileName(attachment_id, channel_id, guild_id, premium, key, extendedExpiration));
     }
     noteNoCredentials(stage, outcome) {
         if (this.noCredentials && !this.scanner)
@@ -541,6 +546,7 @@ export default class FileStorage {
             context,
             hashes: verdict.hashes,
             frames: verdict.frames,
+            matches: verdict.matches,
         };
         void scanner.report(detection, {
             ...evidence,
@@ -554,7 +560,9 @@ export default class FileStorage {
         marked = scanner.track(this.withRetries(async () => {
             whole = await this.markStored(names, category, stage);
         }).catch((error) => console.error(`[FILE SCAN] could not mark ${object} as withheld in the store; this process withholds it: ${error.message}`)));
-        await marked;
+        // The caller waits for a store that answers. One that does not is tried
+        // again without the caller, and this process withholds the file already.
+        await within(this.storeTimeoutMs, "marking", marked).catch(() => { });
     }
     /** Three tries, with the waits of a copy. */
     async withRetries(work) {
@@ -586,11 +594,9 @@ export default class FileStorage {
                 whole.push(name);
             if (stored.metadata[WITHHELD_METADATA])
                 continue;
-            const raw = await this.fetchFileRaw(`${this.s3Url}${this.s3FileBucket}`, name);
+            const raw = await this.readStored(name);
             const { [SCAN_METADATA]: _clear, ...kept } = raw.Metadata ?? {};
-            await this.putMarker(name, category, 
-            // @ts-ignore the Node body is a Readable
-            await collect(raw.Body), kept);
+            await this.putMarker(name, category, await collect(raw.Body, this.storeTimeoutMs), kept);
         }
         return whole;
     }
@@ -602,24 +608,31 @@ export default class FileStorage {
         for (const name of names)
             await this.withRetries(async () => {
                 if (asset)
-                    await this.deleteFile(name);
+                    await this.answer(this.deleteFile(name));
                 else
                     await this.putMarker(name, category);
             });
     }
     async putMarker(Key, category, Body = "", metadata = {}) {
-        await this.s3Files.send(new PutObjectCommand({
+        await this.answer(this.s3Files.send(new PutObjectCommand({
             Bucket: `${this.s3Url}${this.s3FileBucket}`,
             Key,
             Body,
             Metadata: { ...metadata, [WITHHELD_METADATA]: category },
-        }));
+        })));
+    }
+    /** The store's answer, or an error when it takes too long. */
+    answer(asked) {
+        return within(this.storeTimeoutMs, "the store's answer", asked);
+    }
+    readStored(name) {
+        return this.answer(this.fetchFileRaw(`${this.s3Url}${this.s3FileBucket}`, name));
     }
     /** The original bytes of a stored file, for the quarantine only. */
     async readAgain(name, file) {
         let raw;
         try {
-            raw = await this.fetchFileRaw(`${this.s3Url}${this.s3FileBucket}`, name);
+            raw = await this.readStored(name);
         }
         catch (error) {
             if (isMissing(error))
@@ -632,8 +645,13 @@ export default class FileStorage {
             raw.Body?.destroy?.();
             return undefined;
         }
-        // @ts-ignore this works
-        return collect(_fetchFile(raw.Body, key, iv));
+        const body = raw.Body;
+        try {
+            return await collect(_fetchFile(body, key, iv), this.storeTimeoutMs);
+        }
+        finally {
+            body.destroy();
+        }
     }
     /**
      * For the host's shutdown: resolves when every match found so far has been
@@ -651,10 +669,10 @@ export default class FileStorage {
     /** What the store says of an object, or undefined if it is not there. */
     async stored(fileName) {
         try {
-            const head = await this.s3Files.send(new HeadObjectCommand({
+            const head = await this.answer(this.s3Files.send(new HeadObjectCommand({
                 Bucket: `${this.s3Url}${this.s3FileBucket}`,
                 Key: fileName,
-            }));
+            })));
             return { metadata: head.Metadata ?? {}, bytes: head.ContentLength };
         }
         catch (error) {

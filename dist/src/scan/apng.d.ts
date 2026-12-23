@@ -24,7 +24,10 @@ export interface Apng {
     /** Transparency is possible, so a frame can show what is under it. */
     alpha: boolean;
 }
-/** The frames of a PNG, or undefined when it is an ordinary one. */
+/**
+ * The frames of a PNG, or undefined when it is an ordinary one. Throws when it
+ * has too many chunks to look through.
+ */
 export declare function readApng(image: Buffer): Apng | undefined;
 /**
  * The canvas (red, green, blue, alpha) after each frame, in order; valid until

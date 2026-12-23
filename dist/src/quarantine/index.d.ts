@@ -52,6 +52,11 @@ export interface QuarantineRecord {
     /** The user's relevant data from the two weeks before, as the app held it. */
     relevant_data?: unknown;
     relevant_data_error?: string;
+    /**
+     * Set when that data was not ready: it follows as the part `at-match`, and
+     * the item is not reported automatically before this time.
+     */
+    relevant_data_until?: string;
     /** When `sweep` deletes the item, unless it is on hold. */
     expires_at: string;
     priority?: {
@@ -124,6 +129,13 @@ export interface QuarantineRecord {
      * The alert and the log line that name the item's id say where it was.
      */
     incomplete?: string;
+    /**
+     * Only in a list: the item has a record, but it could not be read (the
+     * reason). Everything else here but the id, its time and `content.bytes` is
+     * a blank. The item may be reported or on hold: nothing may be concluded, or
+     * written elsewhere, from what is missing.
+     */
+    unreadable?: string;
     /** Automatic reporting to the NCA (`autoReportBlocker`). */
     nca?: {
         /** Set by an admin: do not report automatically, and why. */
@@ -267,6 +279,8 @@ export interface PutInput {
     subject: QuarantineSubject;
     relevantData?: unknown;
     relevantDataError?: string;
+    /** The relevant data follows (`addRelevantData`, part `at-match`) in this time. */
+    relevantDataWaitMs?: number;
     intake?: Intake;
     /**
      * From `newId`, so that the item can be named before it is written, and a
@@ -302,6 +316,7 @@ export declare class Quarantine {
     private getSealed;
     private remove;
     private listNames;
+    private listObjects;
     /** Append to the access log. A failure here fails the access. */
     logAccess(entry: Omit<AccessEntry, "time">): Promise<void>;
     /**
@@ -333,13 +348,18 @@ export declare class Quarantine {
      */
     put(input: PutInput): Promise<string>;
     private readRecord;
-    /** Every item's id, and whether its record is there. */
+    /** Every item's id, whether its record is there, and the size of its file. */
     private items;
-    /** The items to list: those with a record, and those that will get none. */
-    private itemIds;
+    /**
+     * Every record, newest first. In place of one that was never written (after
+     * a day: it may still come) or cannot be read there is a blank that says so,
+     * without reading the file.
+     */
+    private allRecords;
     /**
      * Every item, newest first, without the relevant data or the file. One whose
-     * record was never written is there with `incomplete` set.
+     * record was never written is there with `incomplete` set, one whose record
+     * cannot be read with `unreadable` set.
      */
     list(actor: string): Promise<QuarantineSummary[]>;
     /** One item's record, with its relevant data and the report as submitted. Not the file. */
@@ -445,7 +465,9 @@ export declare class Quarantine {
         "7_relevant_data_two_weeks": {
             at_match: {} | null;
             at_match_error: string | null;
-            added_since: Record<string, unknown>;
+            added_since: {
+                [x: string]: unknown;
+            };
         };
         "8_previous_reports": {
             relates_to_previous_report: boolean;
@@ -517,8 +539,6 @@ export declare class Quarantine {
      * report is then not sent, rather than sent without its file.
      */
     private mediaFor;
-    /** Every record, without logging a list (internal use). */
-    private allRecords;
     /**
      * The same uploader's other matches to attach to a `csam` report as other
      * relevant information (reg. 6(4)(d)): unreported `harmful-abusive-material`
@@ -719,7 +739,9 @@ export declare function reportFieldsOf(item: QuarantineRecord | QuarantineItem, 
     "7_relevant_data_two_weeks": {
         at_match: {} | null;
         at_match_error: string | null;
-        added_since: Record<string, unknown>;
+        added_since: {
+            [x: string]: unknown;
+        };
     };
     "8_previous_reports": {
         relates_to_previous_report: boolean;

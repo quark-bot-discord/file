@@ -58,6 +58,10 @@ export const REFERENCE_RETENTION_DAYS = 5 * 365;
 /** The report register: six years from a case's last change. */
 export const REGISTER_RETENTION_DAYS = 6 * 365;
 const MAGIC = Buffer.from("QZ1");
+/** What `seal` puts before the bytes: the magic, the nonce and the tag. */
+const SEAL_BYTES = 31;
+/** The part that holds the relevant data read at the match, when it came late. */
+const AT_MATCH = "at-match";
 /**
  * How urgent the report is, chosen by the person preparing it:
  * `immediate_risk` a child is at immediate risk (call 999 first);
@@ -79,6 +83,29 @@ const NCA_KEY_OBJECT = "settings/nca-api-key";
 export class QuarantineNotFound extends Error {
 }
 const ITEM_ID = /^([a-z0-9]+)-[0-9a-f]{12}$/;
+const NO_RECORD = "its record was never written";
+/** What is known of an item without its record. */
+function blankRecord(id, bytes) {
+    const detectedAt = timeOf(id).toISOString();
+    return {
+        id,
+        version: 1,
+        detected_at: detectedAt,
+        source: "unknown",
+        detection: {
+            time: detectedAt,
+            stage: "store",
+            provider: "unknown",
+            category: "unknown",
+            match_type: null,
+            pdq: "",
+            guild_id: "",
+        },
+        content: { stored: bytes !== undefined, bytes: bytes ?? 0, sha256: "" },
+        subject: {},
+        expires_at: addDays(detectedAt, RETENTION_DAYS),
+    };
+}
 /** When the item was made: its id starts with the time. */
 function timeOf(id) {
     const time = new Date(parseInt(ITEM_ID.exec(id)?.[1] ?? "", 36));
@@ -96,7 +123,7 @@ export function seal(key, name, plain) {
 }
 /** Open what `seal` made. Throws if the key, the name or a byte is wrong. */
 export function unseal(key, name, sealed) {
-    if (sealed.length < 31 || !sealed.subarray(0, 3).equals(MAGIC))
+    if (sealed.length < SEAL_BYTES || !sealed.subarray(0, 3).equals(MAGIC))
         throw new Error("Not a sealed quarantine object");
     const iv = sealed.subarray(3, 15);
     const tag = sealed.subarray(15, 31);
@@ -177,7 +204,10 @@ export class Quarantine {
         await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: name }));
     }
     async listNames(prefix) {
-        const names = [];
+        return (await this.listObjects(prefix)).map(({ name }) => name);
+    }
+    async listObjects(prefix) {
+        const objects = [];
         let token;
         do {
             const res = await this.client.send(new ListObjectsV2Command({
@@ -187,10 +217,10 @@ export class Quarantine {
             }));
             for (const item of res.Contents ?? [])
                 if (item.Key)
-                    names.push(item.Key);
+                    objects.push({ name: item.Key, size: item.Size ?? 0 });
             token = res.IsTruncated ? res.NextContinuationToken : undefined;
         } while (token);
-        return names;
+        return objects;
     }
     /** Append to the access log. A failure here fails the access. */
     async logAccess(entry) {
@@ -281,9 +311,13 @@ export class Quarantine {
     async put(input) {
         const id = input.id ?? this.newId();
         const detectedAt = timeOf(id).toISOString();
+        const plain = input.id ? await this.getSealed(`items/${id}/record`) : null;
+        const earlier = plain
+            ? JSON.parse(plain.toString("utf8"))
+            : undefined;
         // Written by an earlier try whose answer was lost: it may have been
         // reported since, so it is not written again.
-        if (input.id && (await this.getSealed(`items/${id}/record`)))
+        if (earlier && !earlier.incomplete)
             return id;
         const record = {
             id,
@@ -304,9 +338,19 @@ export class Quarantine {
             subject: input.subject,
             relevant_data: input.relevantData,
             relevant_data_error: input.relevantDataError,
+            relevant_data_until: input.relevantDataWaitMs
+                ? new Date(this.now().getTime() + input.relevantDataWaitMs).toISOString()
+                : undefined,
             intake: input.intake,
             expires_at: addDays(detectedAt, RETENTION_DAYS),
         };
+        // Somebody acted on the item between two tries, when it had no record of
+        // its own: what they decided stays, what was not known is filled in.
+        if (earlier) {
+            const { hold, priority, report, supplementary, included_in, nca, channel_context } = earlier;
+            Object.assign(record, { hold, priority, report, supplementary, included_in, nca, channel_context });
+            record.expires_at = later(record.expires_at, earlier.expires_at);
+        }
         // Content first: a record never points at content that was not written.
         if (input.content)
             await this.putSealed(`items/${id}/content`, input.content);
@@ -330,68 +374,69 @@ export class Quarantine {
         const content = await this.getSealed(`items/${id}/content`);
         if (!content)
             throw new QuarantineNotFound(id);
-        const detectedAt = timeOf(id).toISOString();
         return {
-            id,
-            version: 1,
-            detected_at: detectedAt,
-            source: "unknown",
-            detection: {
-                time: detectedAt,
-                stage: "store",
-                provider: "unknown",
-                category: "unknown",
-                match_type: null,
-                pdq: "",
-                guild_id: "",
-            },
+            ...blankRecord(id, content.length),
             content: {
                 stored: true,
                 bytes: content.length,
                 sha256: createHash("sha256").update(content).digest("hex"),
             },
-            subject: {},
-            expires_at: addDays(detectedAt, RETENTION_DAYS),
-            incomplete: "its record was never written",
+            incomplete: NO_RECORD,
         };
     }
-    /** Every item's id, and whether its record is there. */
+    /** Every item's id, whether its record is there, and the size of its file. */
     async items() {
         const items = new Map();
-        for (const name of await this.listNames("items/")) {
+        for (const { name, size } of await this.listObjects("items/")) {
             const [, id, part] = name.split("/");
             if (!ITEM_ID.test(id))
                 continue;
-            const hasRecord = part === "record" || !!items.get(id)?.hasRecord;
-            items.set(id, { hasRecord });
+            const item = items.get(id) ?? { hasRecord: false };
+            if (part === "record")
+                item.hasRecord = true;
+            if (part === "content")
+                item.bytes = Math.max(0, size - SEAL_BYTES);
+            items.set(id, item);
         }
         return items;
     }
-    /** The items to list: those with a record, and those that will get none. */
-    async itemIds() {
+    /**
+     * Every record, newest first. In place of one that was never written (after
+     * a day: it may still come) or cannot be read there is a blank that says so,
+     * without reading the file.
+     */
+    async allRecords() {
         const latest = this.now().getTime() - RECORD_WAIT_MS;
-        return [...(await this.items())]
-            .filter(([id, item]) => item.hasRecord || timeOf(id).getTime() < latest)
-            .map(([id]) => id);
+        const items = [...(await this.items())].sort(([a], [b]) => (a < b ? 1 : -1));
+        const records = [];
+        for (const [id, { hasRecord, bytes }] of items) {
+            if (!hasRecord) {
+                if (timeOf(id).getTime() < latest)
+                    records.push({ ...blankRecord(id, bytes), incomplete: NO_RECORD });
+                continue;
+            }
+            try {
+                records.push(await this.readRecord(id));
+            }
+            catch (error) {
+                if (error instanceof QuarantineNotFound)
+                    continue;
+                const unreadable = error.message;
+                console.error(`[FILE SCAN] quarantine: the record of ${id} cannot be read: ${unreadable}`);
+                records.push({ ...blankRecord(id, bytes), unreadable });
+            }
+        }
+        return records;
     }
     /**
      * Every item, newest first, without the relevant data or the file. One whose
-     * record was never written is there with `incomplete` set.
+     * record was never written is there with `incomplete` set, one whose record
+     * cannot be read with `unreadable` set.
      */
     async list(actor) {
-        const ids = (await this.itemIds()).sort().reverse();
-        const records = [];
-        for (const id of ids) {
-            try {
-                // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                const { relevant_data, ...summary } = await this.readRecord(id);
-                records.push(summary);
-            }
-            catch (error) {
-                if (!(error instanceof QuarantineNotFound))
-                    throw error;
-            }
-        }
+        const records = (await this.allRecords()).map(
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        ({ relevant_data, ...summary }) => summary);
         await this.logAccess({ actor, action: "list", detail: `${records.length} items` });
         return records;
     }
@@ -434,7 +479,7 @@ export class Quarantine {
             };
             await this.writeRecord(record);
         }
-        await this.logAccess({ actor, action: "add_relevant_data", id, detail: part });
+        await this.logDone({ actor, action: "add_relevant_data", id, detail: part });
     }
     /**
      * The bot will add the channel's messages around this match once its
@@ -559,10 +604,18 @@ export class Quarantine {
         const guildId = item.subject.guild_id ?? item.detection.guild_id;
         const out = [];
         for (const name of await this.listNames("references/")) {
-            const plain = await this.getSealed(name);
-            if (!plain)
+            let kept;
+            try {
+                const plain = await this.getSealed(name);
+                if (!plain)
+                    continue;
+                kept = JSON.parse(plain.toString("utf8"));
+            }
+            catch (error) {
+                // One that cannot be read must not stop every report.
+                console.error(`[FILE SCAN] quarantine: ${name} cannot be read: ${error.message}`);
                 continue;
-            const kept = JSON.parse(plain.toString("utf8"));
+            }
             if (kept.id === item.id)
                 continue;
             let keptUser = kept.user_id;
@@ -573,9 +626,8 @@ export class Quarantine {
                     keptUser = keptUser ?? other.subject.user_id ?? other.detection.user_id;
                     keptGuild = keptGuild ?? other.subject.guild_id ?? other.detection.guild_id;
                 }
-                catch (error) {
-                    if (!(error instanceof QuarantineNotFound))
-                        throw error;
+                catch {
+                    // Gone, or it cannot be read: known by its reference only.
                 }
             }
             const sameUser = !!userId && keptUser === userId;
@@ -625,6 +677,11 @@ export class Quarantine {
             return "already reported";
         if (record.incomplete)
             return `${record.incomplete}: find the match by this id in the alerts and report it by hand`;
+        if (record.unreadable)
+            return `its record cannot be read (${record.unreadable}): it may have been reported already`;
+        const until = record.relevant_data_until;
+        if (until && this.now().getTime() < Date.parse(until))
+            return `waiting for the user's data (until ${until.slice(11, 16)} UTC)`;
         const ctx = record.channel_context;
         if (ctx && !ctx.done_at && this.now().getTime() < Date.parse(ctx.pending_until) + CONTEXT_WAIT_MS)
             return `waiting for the channel's messages around it (until ${ctx.pending_until.slice(11, 16)} UTC)`;
@@ -648,6 +705,8 @@ export class Quarantine {
         if (attachment) {
             const earlier = others.find((o) => o.id !== record.id &&
                 (o.subject.attachment_id ?? o.detection.attachment_id) === attachment &&
+                // One that is itself not reported covers nothing.
+                (o.report || o.intake || o.detection.category === "csam") &&
                 (o.report ||
                     o.detected_at < record.detected_at ||
                     (o.detected_at === record.detected_at && o.id < record.id)));
@@ -699,20 +758,6 @@ export class Quarantine {
                 }
                 : {}),
         };
-    }
-    /** Every record, without logging a list (internal use). */
-    async allRecords() {
-        const out = [];
-        for (const id of await this.itemIds()) {
-            try {
-                out.push(await this.readRecord(id));
-            }
-            catch (error) {
-                if (!(error instanceof QuarantineNotFound))
-                    throw error;
-            }
-        }
-        return out;
     }
     /**
      * The same uploader's other matches to attach to a `csam` report as other
@@ -1241,7 +1286,15 @@ function assetOf(d) {
  * by the store), and billing records (from the app, which holds them).
  */
 export function reportFieldsOf(item, extra = {}) {
-    const s = item.subject;
+    const { [AT_MATCH]: late, ...parts } = "relevant_data_parts" in item ? item.relevant_data_parts : {};
+    const { data: lateData, error: lateError } = (late ?? {});
+    const atMatch = item.relevant_data ?? lateData ?? null;
+    const guild = atMatch?.guild;
+    const s = {
+        ...item.subject,
+        guild_name: item.subject.guild_name ||
+            (typeof guild?.name === "string" ? guild.name : undefined),
+    };
     const d = item.detection;
     const asset = item.intake ? null : assetOf(d);
     const userId = s.user_id ?? d.user_id ?? (asset?.key === "mavatar" ? d.channel_id : undefined);
@@ -1273,7 +1326,6 @@ export function reportFieldsOf(item, extra = {}) {
         notAvailable.push("Server name: not known at the time");
     if (extra.exif && "tags" in extra.exif && !extra.exif.tags && !extra.exif.raw_base64)
         notAvailable.push("EXIF data: none in the file");
-    const parts = "relevant_data_parts" in item ? item.relevant_data_parts : {};
     const previous = extra.previousReports ?? [];
     return {
         "1_reporting_service": {
@@ -1357,8 +1409,10 @@ export function reportFieldsOf(item, extra = {}) {
             ...(asset ? { asset: { belongs_to: asset.belongs_to, image_hash: asset.image_hash } } : {}),
         },
         "7_relevant_data_two_weeks": {
-            at_match: item.relevant_data ?? null,
-            at_match_error: item.relevant_data_error ?? null,
+            at_match: atMatch,
+            at_match_error: late
+                ? (lateError ?? null)
+                : (item.relevant_data_error ?? null),
             added_since: parts,
         },
         "8_previous_reports": {

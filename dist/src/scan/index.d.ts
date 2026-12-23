@@ -2,7 +2,7 @@ import { Scanner } from "./scanner.js";
 import type { Quarantine } from "../quarantine/index.js";
 export { ArachnidShieldMatcher } from "./arachnid.js";
 export { Scanner } from "./scanner.js";
-export type { Detection, DetectionEvidence, Match, Matcher, Verdict, } from "./scanner.js";
+export type { Detection, DetectionEvidence, FrameMatch, Match, Matcher, Verdict, } from "./scanner.js";
 export { onScanCount, scanCounts } from "./counts.js";
 export type { ScanCountListener, ScanCountName } from "./counts.js";
 export { FileWithheld } from "./withheld.js";

@@ -1,13 +1,11 @@
 import { Worker } from "worker_threads";
 import type { Sharp } from "sharp";
 import { composeApng, readApng } from "./apng.js";
+import type { Apng } from "./apng.js";
+import { HasherUnavailable, TooManyPixels } from "./errors.js";
 import type { HashReply, HashRequest } from "./pdqWorker.js";
 
-/** sharp or the hash worker could not be loaded: no image can be hashed at all. */
-export class HasherUnavailable extends Error {}
-
-/** Decoding the image would take more memory than one check is allowed. */
-export class TooManyPixels extends Error {}
+export { HasherUnavailable, TooManyPixels } from "./errors.js";
 
 /**
  * Loaded on first use, not at import: sharp is a native module, and a consumer
@@ -118,6 +116,10 @@ const ANIMATED_PNG_MB_PER_MEGAPIXEL = 45;
  */
 const ANIMATED_PNG_PIXELS = 210_000_000;
 const DECODE_BUDGET_MB = 150;
+/** The pages of one TIFF, or the pictures of one AVIF, together. */
+const PAGES_PIXELS = 400_000_000;
+/** An AVIF has fewer than ten. */
+const MAX_BOXES = 1000;
 /** libvips' own ceiling, which applies whatever the format. */
 const MAX_PIXELS = 268_402_689;
 
@@ -202,16 +204,24 @@ async function hashPicture(
   return { hash: Buffer.from(result.hash), quality: result.quality };
 }
 
-/** The type of each box at the top level of an AVIF file. */
-function* boxes(image: Buffer): Generator<string> {
-  for (let at = 0; at + 8 <= image.length; ) {
-    yield image.toString("latin1", at + 4, at + 8);
+/**
+ * Whether an AVIF file has a track ("moov") at its top level, where the frames
+ * of a sequence are. Also true of a file with too many boxes to look through.
+ */
+function hasTrack(image: Buffer): boolean {
+  for (let at = 0, seen = 0; at + 8 <= image.length; seen++) {
+    if (
+      seen === MAX_BOXES ||
+      image.toString("latin1", at + 4, at + 8) === "moov"
+    )
+      return true;
     const size = image.readUInt32BE(at);
     if (size === 1 && at + 16 <= image.length)
       at += Math.max(16, Number(image.readBigUInt64BE(at + 8)));
     else if (size >= 8) at += size;
-    else return;
+    else return false;
   }
+  return false;
 }
 
 /**
@@ -244,8 +254,6 @@ export async function pdqHashFrames(
     }).metadata();
   const first = await header(0);
   const { format = "", isProgressive } = first;
-  const apng = format === "png" ? readApng(image) : undefined;
-  const total = apng?.total ?? (PAGED.has(format) ? (first.pages ?? 1) : 1);
 
   const frames: PdqFrames["frames"] = [];
   let problem: Error | undefined;
@@ -255,14 +263,22 @@ export async function pdqHashFrames(
     return error instanceof HasherUnavailable;
   };
 
+  let apng: Apng | undefined;
+  try {
+    if (format === "png") apng = readApng(image);
+  } catch (error) {
+    failed(error);
+  }
+  const total = apng?.total ?? (PAGED.has(format) ? (first.pages ?? 1) : 1);
+
   const chosen = framesToHash(total, maxFrames);
+  let pagesLeft = PAGES_PIXELS;
   for (const frame of apng ? [0] : chosen) {
     try {
       // The pages of a TIFF and the pictures of an AVIF each have a size.
+      const sized = format === "tiff" || format === "heif";
       const { width = 0, height = 0 } =
-        frame > 0 && (format === "tiff" || format === "heif")
-          ? await header(frame)
-          : first;
+        frame > 0 && sized ? await header(frame) : first;
       checkSize(
         format,
         width,
@@ -271,6 +287,10 @@ export async function pdqHashFrames(
           ? INTERLACED_PNG_MB_PER_MEGAPIXEL
           : (MB_PER_MEGAPIXEL[format] ?? MB_PER_MEGAPIXEL.heif),
       );
+      if (sized && (pagesLeft -= width * height) < 0) {
+        failed(new TooManyPixels(`${format}, ${total} pages together`));
+        break;
+      }
       const picture = sharp(image, {
         failOn: "none",
         sequentialRead: true,
@@ -324,9 +344,9 @@ export async function pdqHashFrames(
     }
   }
 
-  // The frames of an AVIF sequence are in a track of their own ("moov"), which
-  // nothing here can decode: only its still picture has been checked.
-  if (format === "heif" && !problem && [...boxes(image)].includes("moov"))
+  // Nothing here can decode the track of an AVIF sequence: only its still
+  // picture has been checked.
+  if (format === "heif" && !problem && hasTrack(image))
     problem = new Error("the frames of an AVIF sequence cannot be read");
 
   return done();

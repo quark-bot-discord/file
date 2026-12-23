@@ -35,9 +35,11 @@ const hashOf = (file) => createHash("sha256").update(file).digest();
 let cdn, store, hook, urls;
 /** What the store holds, what it was asked, and what it does before a PUT. */
 let objects, puts, beforePut, served;
-let alerts, hookAnswer, onAlert;
+let alerts, hookAnswer, hookPauses, onAlert;
 let lines, counted, stopCounting;
 let known, away;
+/** Whether the store stops in the middle of this read. */
+let stalls;
 
 const listen = (server) =>
   new Promise((resolve) =>
@@ -76,6 +78,8 @@ before(async () => {
         ...object.metadata,
         "content-length": object.body.length,
       });
+      if (req.method === "GET" && stalls(name))
+        return res.write(object.body.subarray(0, object.body.length / 2));
       return res.end(req.method === "GET" ? object.body : "");
     }
     if (req.method === "DELETE") {
@@ -97,7 +101,12 @@ before(async () => {
     res.end();
   });
   hook = http.createServer(async (req, res) => {
-    alerts.push(JSON.parse(await bodyOf(req)).content);
+    const { content } = JSON.parse(await bodyOf(req));
+    if (hookPauses.length > 0) {
+      res.writeHead(429, { "retry-after": hookPauses.shift() });
+      return res.end();
+    }
+    alerts.push(content);
     onAlert(alerts.length);
     res.writeHead(hookAnswer);
     res.end();
@@ -120,9 +129,11 @@ beforeEach(() => {
   objects = new Map();
   puts = [];
   beforePut = () => false;
+  stalls = () => false;
   served = PICTURE;
   alerts = [];
   hookAnswer = 204;
+  hookPauses = [];
   onAlert = () => {};
   known = new Set();
   away = false;
@@ -258,6 +269,18 @@ const seen = (name, labels = {}) =>
   ).length;
 const contentOf = (bucket, id) =>
   bucket.quarantine["getSealed"](`items/${id}/content`);
+const detectionOf = (attachment_id) => ({
+  time: new Date().toISOString(),
+  stage: "store",
+  source: "bot",
+  provider: "test-matcher",
+  category: "csam",
+  match_type: "near",
+  pdq: "",
+  guild_id: GUILD,
+  channel_id: CHANNEL,
+  attachment_id,
+});
 const it = (name, run) => test(name, { timeout: 30_000 }, run);
 
 // ------------------------------------------------- the stored copy (1)
@@ -478,6 +501,7 @@ it("what waits for the quarantine is limited, and what is given up can come agai
     [...scanner["open"].values()].map((m) => m.detection.attachment_id),
     ["1"],
   );
+  await scanner["posting"];
   assert.match(
     alerts.at(-1),
     /given up \(too many files are waiting already\)/,
@@ -515,29 +539,223 @@ it("a stored copy that is gone before the quarantine took it ends the tries, and
   assert.ok(!alerts.at(-1).includes("is withheld and stays"));
 });
 
-it("the relevant data that never comes does not hold up the file", async () => {
+it("the files that wait are tried one after the other, never two in memory", async () => {
+  const bucket = quarantineBucket();
+  bucket.refuse = () => true;
+  const scanner = scannerWith({ quarantine: bucket.quarantine });
+  let [inMemory, most] = [0, 0];
+  const put = bucket.quarantine.put;
+  bucket.quarantine.put = async function (input) {
+    try {
+      for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+      return await put.call(this, input);
+    } finally {
+      inMemory--;
+    }
+  };
+  const reload = async () => {
+    most = Math.max(most, ++inMemory);
+    return PICTURE;
+  };
+  for (let i = 0; i < 10; i++)
+    await scanner.report(detectionOf(String(i)), { content: PICTURE, reload });
+  bucket.refuse = () => false;
+  inMemory = 0;
+  assert.equal(await scanner.settled(), 0);
+  assert.equal(bucket.items().length, 10);
+  assert.equal(most, 1);
+});
+
+it("the file does not wait for the relevant data, which is added when it comes", async () => {
+  const bucket = quarantineBucket();
+  const scanner = scannerWith({ quarantine: bucket.quarantine });
+  let come;
+  const data = new Promise((resolve) => (come = resolve));
+  const id = await scanner.report(detectionOf("1"), {
+    content: PICTURE,
+    relevantData: () => data,
+  });
+  assert.ok(id, "kept while the data is still read");
+  come({ guild: { name: "A server" }, posted_as: "by a bot account" });
+  assert.equal(await scanner.settled(), 0);
+  const fields = await bucket.quarantine.reportFields(id, "admin:1");
+  assert.equal(
+    fields["7_relevant_data_two_weeks"].at_match.posted_as,
+    "by a bot account",
+  );
+});
+
+it("relevant data that takes longer than a report waits is still added when it comes", async () => {
   const bucket = quarantineBucket();
   const scanner = scannerWith({
     quarantine: bucket.quarantine,
     alertWebhook: undefined,
   });
   mock.timers.enable({ apis: ["setTimeout"] });
-  const reported = scanner.report(
-    {
-      time: "",
-      stage: "upload",
-      source: "dashboard",
-      provider: "p",
-      category: "csam",
-      match_type: null,
-      pdq: "",
-      guild_id: GUILD,
-    },
-    { content: PICTURE, relevantData: () => new Promise(() => {}) },
-  );
-  mock.timers.tick(30_000);
-  const item = await bucket.quarantine.get(await reported, "admin:1");
-  assert.equal(item.relevant_data_error, "not ready after 30 s");
+  let come;
+  const data = new Promise((resolve) => (come = resolve));
+  const id = await scanner.report(detectionOf("1"), {
+    content: PICTURE,
+    relevantData: () => data,
+  });
+  const atMatch = async () =>
+    (await bucket.quarantine.reportFields(id, "admin:1"))[
+      "7_relevant_data_two_weeks"
+    ];
+  mock.timers.tick(5 * 60 * 1000);
+  await scanner.settled();
+  assert.equal((await atMatch()).at_match_error, "not ready after 5 minutes");
+  come({ late: true });
+  await new Promise(setImmediate);
+  await scanner.settled();
+  assert.deepEqual((await atMatch()).at_match, { late: true });
+  assert.equal((await atMatch()).at_match_error, null);
+});
+
+it("relevant data that could not be read is read again, with the next try and after the file is kept", async () => {
+  for (const [refusals, atOnce] of [
+    [0, true],
+    [0, false],
+    [1, true],
+    [1, false],
+  ]) {
+    const bucket = quarantineBucket();
+    let puts = 0;
+    bucket.refuse = (name) => name.endsWith("/content") && puts++ < refusals;
+    const scanner = scannerWith({ quarantine: bucket.quarantine });
+    let reads = 0;
+    await scanner.report(detectionOf("1"), {
+      content: PICTURE,
+      relevantData: () => {
+        const error = new Error("the cache is away");
+        if (++reads > 1) return { reads };
+        if (atOnce) throw error;
+        return Promise.reject(error);
+      },
+    });
+    await scanner.settled();
+    assert.equal(await scanner.settled(), 0);
+    const [id] = bucket.items();
+    const { at_match, at_match_error } = (
+      await bucket.quarantine.reportFields(id, "admin:1")
+    )["7_relevant_data_two_weeks"];
+    assert.deepEqual(at_match, { reads: 2 });
+    assert.equal(at_match_error, null);
+  }
+});
+
+it("a store that stops in the middle of the file: the reader gets its answer, and the marking is tried again", async () => {
+  await copy(process_());
+  learn();
+  const bucket = quarantineBucket();
+  const files = process_({ quarantine: bucket.quarantine });
+  files.storeTimeoutMs = 100;
+  let reads = 0;
+  stalls = () => ++reads === 2;
+  await assert.rejects(read(files), withheld());
+  assert.equal(await files.settled(), 0);
+  assert.equal(reads, 3);
+  assert.ok([...objects.values()].every(({ body }) => body.length === 0));
+  assert.equal(bucket.items().length, 1);
+});
+
+it("a stored copy that stops when it is read again: the tries go on, and end after 12 hours", async () => {
+  await copy(process_());
+  learn();
+  const bucket = quarantineBucket();
+  bucket.refuse = () => true;
+  const files = process_({ quarantine: bucket.quarantine });
+  files.storeTimeoutMs = 100;
+  await assert.rejects(read(files), withheld());
+  await files.settled();
+  bucket.refuse = () => false;
+  stalls = () => true;
+  const [match] = files.scanner["open"].values();
+  const { tries } = match;
+  assert.equal(await files.settled(), 1);
+  assert.equal(match.tries, tries + 1);
+  match.since -= 13 * 60 * 60 * 1000;
+  assert.equal(await files.settled(), 0);
+  assert.match(alerts.at(-1), /given up \(tried for 12 hours\)/);
+});
+
+it("an asset stored under the other plan's name goes too", async () => {
+  await copy(process_(), { key: "mavatar", premium: true });
+  assert.equal(objects.size, 1);
+  learn();
+  const files = process_({ quarantine: quarantineBucket().quarantine });
+  await assert.rejects(copy(files, { key: "mavatar" }), withheld());
+  assert.equal(await files.settled(), 0);
+  assert.equal(objects.size, 0);
+});
+
+// ------------------------------------------------- two categories
+
+it("csam names the file whatever the order of its pictures, and every match is in the record", async () => {
+  const [harmful, csam] = [Buffer.alloc(32, 1), Buffer.alloc(32, 2)];
+  const categories = new Map([
+    [harmful.toString("hex"), "harmful-abusive-material"],
+    [csam.toString("hex"), "csam"],
+  ]);
+  const matcher = {
+    name: "test-matcher",
+    lookup: async (hash) => ({
+      category: categories.get(hash.toString("hex")),
+      matchType: "near",
+      details: { of: hash.toString("hex") },
+    }),
+  };
+  for (const order of [
+    [harmful, csam],
+    [csam, harmful],
+  ]) {
+    const bucket = quarantineBucket();
+    objects.clear();
+    alerts = [];
+    const files = process_({
+      matcher,
+      quarantine: bucket.quarantine,
+      frameHasher: async () => ({
+        frames: order.map((hash, frame) => ({ hash, quality: 100, frame })),
+        total: 2,
+      }),
+    });
+    await assert.rejects(copy(files), withheld("csam"));
+    assert.equal(await files.settled(), 0);
+    const [id] = bucket.items();
+    const { detection } = await bucket.quarantine.get(id, "admin:1");
+    assert.equal(detection.category, "csam");
+    assert.equal(detection.pdq, csam.toString("base64"));
+    assert.equal(detection.frame, order.indexOf(csam));
+    assert.deepEqual(
+      detection.matches.map((m) => [
+        m.frame,
+        m.pdq,
+        m.category,
+        m.match_details,
+      ]),
+      order.map((hash, frame) => [
+        frame,
+        hash.toString("base64"),
+        categories.get(hash.toString("hex")),
+        { of: hash.toString("hex") },
+      ]),
+    );
+    assert.match(alerts[0], /Pictures that matched: .*`csam` \(\d\)/);
+  }
+});
+
+it("a file kept in another category is kept again when it is csam, and not the other way round", async () => {
+  const bucket = quarantineBucket();
+  const scanner = scannerWith({ quarantine: bucket.quarantine });
+  const report = (category) =>
+    scanner.report({ ...detectionOf("1"), category }, { content: PICTURE });
+  assert.ok(await report("harmful-abusive-material"));
+  assert.equal(await report("harmful-abusive-material"), undefined);
+  assert.ok(await report("csam"));
+  assert.equal(await report("harmful-abusive-material"), undefined);
+  assert.equal(await report("csam"), undefined);
+  assert.equal(bucket.items().length, 2);
 });
 
 // ------------------------------------------------- known first (4)
@@ -611,7 +829,33 @@ it("an alert that was not delivered is sent again with a later copy, and the ite
   assert.equal(bucket.items().length, 1);
 });
 
+it("the alerts wait as long as the webhook asks, all of them, and none is lost", async () => {
+  const scanner = scannerWith();
+  hookPauses = ["0.01", "0.01", "0.01", "0.01"];
+  await Promise.all(
+    ["1", "2", "3"].map((id) =>
+      scanner.report(detectionOf(id), { content: PICTURE }),
+    ),
+  );
+  assert.deepEqual(
+    alerts.map((alert) => /attachment `(\d)`/.exec(alert)[1]),
+    ["1", "2", "3"],
+  );
+  assert.equal(seen("alerts", { result: "delivered" }), 3);
+});
+
 // ------------------------------------------------- nothing silent (5, 6)
+
+it("a long animation of which some frames were checked is clear, and counted", async () => {
+  const frames = [{ hash: Buffer.alloc(32), quality: 100, frame: 0 }];
+  const scanner = scannerWith({
+    frameHasher: async () => ({ frames, total: 40 }),
+  });
+  assert.equal((await scanner.check(PICTURE, "store")).status, "clear");
+  assert.equal(seen("partly", { stage: "store" }), 1);
+  await scannerWith().check(PICTURE, "store");
+  assert.equal(seen("partly"), 1);
+});
 
 it("every file that goes on unchecked is counted by its reason, and logged at most once a minute", async () => {
   away = true;
