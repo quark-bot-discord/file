@@ -2,8 +2,9 @@ import hashjs from "hash.js";
 const { sha512 } = hashjs;
 import { createHmac } from "crypto";
 import { PassThrough, pipeline } from "stream";
+import { finished } from "stream/promises";
 import { Upload } from "@aws-sdk/lib-storage";
-import { PutBucketLifecycleConfigurationCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand, S3Client, NoSuchKey, DeleteObjectsCommand, PutObjectCommand, } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, PutBucketLifecycleConfigurationCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand, S3Client, NoSuchKey, DeleteObjectsCommand, PutObjectCommand, } from "@aws-sdk/client-s3";
 import { downloadFile as _downloadFile } from "./core/downloadFile.js";
 import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
@@ -97,8 +98,18 @@ const KEY_VERSION_METADATA = "kv";
 const WITHHELD_METADATA = "withheld";
 /** Stored copies this process knows to be withheld, whatever the store says. */
 const MAX_WITHHELD_NAMES = 10000;
-/** S3 user-metadata key set to "clear" on a file that passed the check when stored. */
+/**
+ * S3 user-metadata key set to "clear" on a file that passed the check when
+ * stored. An asset also gets the reason why there was nothing to compare
+ * (`featureless`, `not_image`): it is handed out without a second look, so
+ * what is on it must say that it was looked at.
+ */
 const SCAN_METADATA = "scan";
+const markOf = (verdict) => verdict.status === "clear"
+    ? "clear"
+    : verdict.status === "skipped"
+        ? verdict.reason
+        : undefined;
 /** A member's avatar (key `mavatar`) is stored under the member's own id. */
 const assetUser = (key, ownerId) => key === "mavatar" ? String(ownerId) : undefined;
 /** Assets are given one fixed size, which says nothing about the file. */
@@ -111,6 +122,8 @@ export default class FileStorage {
         this.storeTimeoutMs = 30000;
         /** Object names of matched files, and their category. */
         this.withheldNames = new Map();
+        /** Assets that are being checked before they are handed out, by name. */
+        this.assetChecks = new Map();
         this.downloadIp = downloadIp;
         this.scanner =
             scanner === null
@@ -326,8 +339,9 @@ export default class FileStorage {
                 // The key derivation needs the original size; kept so an admin can
                 // read the copy back for the quarantine (`file/attachments`).
                 metadata.sz = String(file_size);
-                if (scan.verdict?.status === "clear")
-                    metadata[SCAN_METADATA] = "clear";
+                const mark = scan.verdict && markOf(scan.verdict);
+                if (mark && (mark === "clear" || key != null))
+                    metadata[SCAN_METADATA] = mark;
                 const upload = this.uploadFrom(stream, {
                     Bucket: this.s3FileBucket,
                     Key: fileName,
@@ -458,7 +472,7 @@ export default class FileStorage {
         // file that was clear when stored may match by the time it is re-uploaded.
         // Reading the first bytes also does what primeStream does above.
         const scanned = await scanner
-            .scanStream(stream, file_size, "reupload")
+            .scanStream(stream, file_size, "reupload", { isOptional: key != null })
             .catch((error) => {
             throw withheld ? new FileWithheld(withheld, "reupload") : error;
         });
@@ -500,7 +514,73 @@ export default class FileStorage {
             stream: scanned.stream,
             size: raw.ContentLength,
             name: fileName,
+            verdict,
         };
+    }
+    /**
+     * Whether an asset is stored and may be handed out by its address, to a
+     * reader that makes no check. One that has a note of its check may. Any
+     * other is checked now, and that is noted on it first. Rejects with
+     * FileWithheld when it matches (dealt with as in fetchFile) or could not be
+     * checked. Callers at the same time share one check.
+     */
+    async mayHandOut(guild_id, channel_id, attachment_id, file_size, quark_premium, key = null, extendedExpiration = false) {
+        const scanner = this.scanner;
+        const refuseUnchecked = (reason) => {
+            scanner?.noteUnchecked(reason);
+            return new FileWithheld("unchecked", "reupload");
+        };
+        if (scanner?.unavailable && scanner.failClosed)
+            throw refuseUnchecked(scanner.unavailable);
+        const name = this.getFileName(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration);
+        const stored = await this.stored(name);
+        if (!stored)
+            return false;
+        if (!scanner)
+            return true;
+        const { [SCAN_METADATA]: mark, [WITHHELD_METADATA]: withheld } = stored.metadata;
+        if (mark && !withheld)
+            return true;
+        const running = this.assetChecks.get(name);
+        if (running)
+            return running;
+        if (scanner.failClosed && scanner.matcher.isPaused)
+            throw refuseUnchecked("matcher_unavailable");
+        const check = (async () => {
+            const { stream, verdict } = await this.fetchFile(guild_id, channel_id, attachment_id, file_size, quark_premium, key, extendedExpiration);
+            // Read to its end, which frees its connection.
+            stream.resume();
+            await finished(stream);
+            return !verdict || (await this.noteChecked(name, verdict));
+        })().finally(() => this.assetChecks.delete(name));
+        this.assetChecks.set(name, check);
+        return check;
+    }
+    /**
+     * Notes on a stored asset what its check found, so that it is handed out
+     * from now on without another. Nothing for a match or an error. The store
+     * copies the object onto itself: one deleted meanwhile does not come back.
+     * Resolves with whether it is still there.
+     */
+    async noteChecked(name, verdict) {
+        const stored = await this.stored(name);
+        if (!stored)
+            return false;
+        const mark = markOf(verdict);
+        if (!mark || stored.metadata[SCAN_METADATA] === mark)
+            return true;
+        const copied = this.answer(this.s3Files.send(new CopyObjectCommand({
+            Bucket: `${this.s3Url}${this.s3FileBucket}`,
+            Key: name,
+            CopySource: `${this.s3FileBucket}/${encodeURIComponent(name)}`,
+            MetadataDirective: "REPLACE",
+            Metadata: { ...stored.metadata, [SCAN_METADATA]: mark },
+        })));
+        return copied.then(() => true, (error) => {
+            if (isMissing(error))
+                return false;
+            throw error;
+        });
     }
     /**
      * The names a file can be stored under. The name says which plan the server

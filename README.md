@@ -36,6 +36,15 @@ to the item when it comes, as the part `at-match`, and a report has it where it
 always was. The item is not reported automatically for 5 minutes meanwhile. A
 read that fails is tried again.
 
+The readers of an asset get its address and key and make no check. So the
+process that gives these out asks `mayHandOut` first. It is true for an asset
+that has a note of its check: `clear`, or why there was nothing to compare
+(`featureless`, `not_image`). One without a note (stored before the check, or
+while it failed) is checked at that moment, once for all who ask, and noted
+before the answer. A match is dealt with as in `fetchFile`; with no verdict it
+throws `FileWithheld("unchecked")` and the next use tries again. Whoever checks a
+stored asset in another way writes the same note with `noteChecked`.
+
 An image of an asset that could not be checked is not stored, so the next
 request for it tries again. Nobody waits for a service that is down: after a
 request that failed, images of assets are refused at once, unloaded, for 10
@@ -65,10 +74,9 @@ or whatever else the matcher classified it as) and `stage` (`store` or
 - Frames of an animation past `FILE_SCAN_MAX_FRAMES` (default 32): past that,
   32 frames spread evenly from the first to the last are checked.
 - Material that is not already in the matcher's database.
-- Assets (stored with a `key`) are checked when stored if the process that
-  stores them is configured, but the asset readers call `fetchFileRaw`
-  directly and are not checked on the way out. One stored before that, or
-  before 23 December 2026 while the service was down, has no "clear" mark.
+- A new match of an asset (stored with a `key`) that passed the check before:
+  its readers call `fetchFileRaw` directly and make no check. asset-storage's
+  recheck job compares all of them again.
 
 ### Configuration
 

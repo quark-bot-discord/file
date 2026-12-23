@@ -93,6 +93,18 @@ before(async () => {
       Object.entries(req.headers).filter(([h]) => h.startsWith("x-amz-meta-")),
     );
     const refused = await beforePut(name, body, metadata);
+    const source = req.headers["x-amz-copy-source"];
+    if (source && !refused) {
+      const from = objects.get(decodeURIComponent(source.split("/").pop()));
+      assert.equal(req.headers["x-amz-metadata-directive"], "REPLACE");
+      if (!from) {
+        res.writeHead(404, { "content-type": "application/xml" });
+        return res.end("<Error><Code>NoSuchKey</Code></Error>");
+      }
+      objects.set(name, { body: from.body, metadata });
+      res.writeHead(200, { "content-type": "application/xml" });
+      return res.end("<CopyObjectResult><ETag>e</ETag></CopyObjectResult>");
+    }
     if (refused) {
       res.writeHead(503, { "content-type": "application/xml" });
       return res.end("<Error><Code>SlowDown</Code></Error>");
@@ -1290,6 +1302,153 @@ it("the pause grows to one minute and no further, and a picture that never asks 
   // Answered, though not for this hash.
   await assert.rejects(matcher.lookup(Buffer.alloc(32)), /no result/);
   assert.ok(matcher.mayAsk() && matcher.mayAsk());
+});
+
+const mayHandOut = (files, { key } = asset) =>
+  files.mayHandOut(GUILD, CHANNEL, FILE, served.length, false, key);
+const scanMark = () =>
+  [...objects.values()].map(({ metadata }) => metadata["x-amz-meta-scan"])[0];
+/** An asset from the time before the check: no note of one on it. */
+const storeUnchecked = async (file = PICTURE) => {
+  served = file;
+  await copy(process_(null), asset);
+  assert.equal(scanMark(), undefined);
+};
+/** Counts the files that are hashed. */
+function hashing(options) {
+  const seenFiles = [];
+  const { frameHasher } = scannerWith(options);
+  return {
+    seenFiles,
+    frameHasher: async (file, max) => {
+      seenFiles.push(file.length);
+      return frameHasher(file, max);
+    },
+  };
+}
+
+it("a stored asset without a note is checked at its next use, once for all who ask, and noted before it is handed out", async () => {
+  await storeUnchecked();
+  const [{ body }] = objects.values();
+  const { seenFiles, frameHasher } = hashing();
+  const files = process_({ frameHasher });
+  assert.deepEqual(await Promise.all([1, 2, 3].map(() => mayHandOut(files))), [
+    true,
+    true,
+    true,
+  ]);
+  assert.equal(scanMark(), "clear");
+  assert.equal([...objects.values()][0].body, body, "its bytes are as before");
+  assert.equal(await mayHandOut(files), true);
+  assert.equal(await mayHandOut(process_({ frameHasher })), true);
+  assert.equal(seenFiles.length, 1);
+  assert.equal(await mayHandOut(files, { key: "gicon" }), false, "not stored");
+});
+
+for (const [mark, file, quality] of [
+  ["featureless", PICTURE, 0],
+  ["not_image", randomBytes(5000), 100],
+])
+  it(`an asset with nothing to compare (${mark}) is noted as such, when stored or at its next use`, async () => {
+    const { seenFiles, frameHasher } = hashing({
+      frameHasher: async (image) => ({
+        frames: [{ hash: hashOf(image), quality, frame: 0 }],
+        total: 1,
+      }),
+    });
+    const files = process_({ frameHasher });
+    await storeUnchecked(file);
+    assert.equal(await mayHandOut(files), true);
+    assert.equal(scanMark(), mark);
+    const checks = seenFiles.length;
+    assert.equal(await mayHandOut(files), true);
+    assert.equal(seenFiles.length, checks);
+
+    objects.clear();
+    await copy(files, asset);
+    assert.equal(scanMark(), mark);
+    objects.clear();
+    await copy(files);
+    assert.equal(scanMark(), undefined, "an attachment is as before");
+    assert.deepEqual(await read(files), file);
+  });
+
+it("a match found at the next use of a stored asset is withheld, reported once and taken from the store", async () => {
+  await storeUnchecked();
+  learn();
+  const bucket = quarantineBucket();
+  const files = process_({ quarantine: bucket.quarantine });
+  const all = await Promise.allSettled([1, 2].map(() => mayHandOut(files)));
+  for (const { reason } of all) assert.ok(withheld()(reason));
+  await files.settled();
+  assert.equal(alerts.length, 1);
+  assert.equal(bucket.items().length, 1);
+  assert.equal(seen("matches", { stage: "reupload", source: "assets" }), 1);
+  const { detection } = await bucket.quarantine.get(bucket.items()[0], USER);
+  assert.deepEqual([detection.source, detection.user_id], ["assets", CHANNEL]);
+  assert.equal(objects.size, 0);
+  assert.equal(await mayHandOut(files), false);
+});
+
+it("while the check fails a stored asset without a note is withheld, one with a note is not", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await storeUnchecked();
+  service.mode = 503;
+  const files = service.files();
+  for (let use = 0; use < 3; use++)
+    await assert.rejects(mayHandOut(files), withheld("unchecked"));
+  assert.equal(service.asked, 1);
+  assert.equal(scanMark(), undefined);
+  assert.equal(
+    seen("unchecked", {
+      stage: "reupload",
+      outcome: "withheld",
+      reason: "matcher_unavailable",
+    }),
+    3,
+  );
+  assert.equal(await mayHandOut(service.files({ failClosed: false })), true);
+  assert.equal(scanMark(), undefined);
+
+  mock.timers.tick(60_000);
+  service.mode = null;
+  assert.equal(await mayHandOut(files), true);
+  assert.equal(scanMark(), "clear");
+  service.mode = 503;
+  assert.equal(await mayHandOut(service.files()), true);
+});
+
+it("without credentials no stored asset is handed out, unless the fail mode is open or the check is switched off", async () => {
+  await copy(process_(), asset);
+  assert.equal(scanMark(), "clear");
+  await assert.rejects(
+    mayHandOut(await withoutCredentials()),
+    withheld("unchecked"),
+  );
+  const open = await withoutCredentials({ FILE_SCAN_FAIL_MODE: "open" });
+  await storeUnchecked();
+  assert.equal(await mayHandOut(open), true);
+  assert.equal(await mayHandOut(process_(null)), true);
+  assert.equal(scanMark(), undefined);
+});
+
+it("a stored asset whose note cannot be written is not handed out, and one deleted meanwhile does not come back", async () => {
+  await storeUnchecked();
+  const files = process_();
+  beforePut = () => true;
+  await assert.rejects(
+    mayHandOut(files),
+    (error) => !withheld("unchecked")(error),
+  );
+  assert.equal(scanMark(), undefined);
+  beforePut = (name) => void objects.delete(name);
+  assert.equal(await mayHandOut(files), false);
+  assert.equal(objects.size, 0);
+  assert.equal(
+    await files.noteChecked("gone", { status: "clear", hash: "" }),
+    false,
+  );
 });
 
 it("without credentials only an explicit open fail mode hands images out", async () => {

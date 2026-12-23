@@ -6,7 +6,7 @@ import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
 import { FileWithheld, Scanner } from "./scan/index.js";
-import type { DetectionEvidence } from "./scan/index.js";
+import type { DetectionEvidence, Verdict } from "./scan/index.js";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 export { checkMaxAttachmentSize, sortFiles, NoSuchKey, _fetchFile, _downloadFile, FileWithheld, Scanner, };
 export { ArachnidShieldMatcher, onScanCount, scanCounts, scanCredentialsSet, scannerFromEnv, } from "./scan/index.js";
@@ -28,6 +28,8 @@ export default class FileStorage {
     storeTimeoutMs: number;
     /** Object names of matched files, and their category. */
     private withheldNames;
+    /** Assets that are being checked before they are handed out, by name. */
+    private assetChecks;
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
         s3Url: string;
         s3FileBucket: string;
@@ -98,11 +100,42 @@ export default class FileStorage {
         stream: NodeJS.ReadableStream;
         size: number | undefined;
         name: string;
+        verdict?: undefined;
     } | {
         stream: Readable;
         size: number | undefined;
         name: string;
+        verdict: {
+            status: "clear";
+            hash: string;
+            hashes?: string[];
+            frames?: {
+                total: number;
+                checked: number;
+            };
+        } | {
+            status: "skipped";
+            reason: string;
+        } | {
+            status: "error";
+            reason: string;
+        };
     }>;
+    /**
+     * Whether an asset is stored and may be handed out by its address, to a
+     * reader that makes no check. One that has a note of its check may. Any
+     * other is checked now, and that is noted on it first. Rejects with
+     * FileWithheld when it matches (dealt with as in fetchFile) or could not be
+     * checked. Callers at the same time share one check.
+     */
+    mayHandOut(guild_id: string, channel_id: string, attachment_id: string, file_size: number, quark_premium: boolean, key?: string | null, extendedExpiration?: boolean): Promise<boolean>;
+    /**
+     * Notes on a stored asset what its check found, so that it is handed out
+     * from now on without another. Nothing for a match or an error. The store
+     * copies the object onto itself: one deleted meanwhile does not come back.
+     * Resolves with whether it is still there.
+     */
+    noteChecked(name: string, verdict: Verdict): Promise<boolean>;
     /**
      * The names a file can be stored under. The name says which plan the server
      * had when the file was saved; the plan it has now comes first.

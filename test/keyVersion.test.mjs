@@ -157,7 +157,8 @@ test("keyed objects (assets) stay on version 1 even with a secret", async () => 
   const store = new Map();
   const fs = storage(store, "secret-a");
   await save(fs, "mavatar", true);
-  assert.equal(meta([...store.values()][0].Metadata), undefined);
+  // No version, only the note that it is no image.
+  assert.deepEqual(meta([...store.values()][0].Metadata), { scan: "not_image" });
   // asset-storage-node hands out keys with the 4-argument call:
   const legacy = fs.getEncryptionKeys(ids[0], ids[1], ids[2], ids[3]);
   const plain = storage(new Map()).getEncryptionKeys(
