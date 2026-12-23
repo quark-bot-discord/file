@@ -362,6 +362,17 @@ export declare class Quarantine {
      */
     put(input: PutInput): Promise<string>;
     private readRecord;
+    /**
+     * What is known of an item whose record cannot be opened: what a person
+     * recorded for it, or the kept reference of its report.
+     */
+    private unreadableRecord;
+    /**
+     * An item whose record cannot be opened, for a person who settles it by
+     * hand. Not when no other record opens either: then the key of this service
+     * is the wrong one, and what it wrote no other service could open.
+     */
+    private toSettle;
     /** Every item's id, which parts are there, and the size of its file. */
     private items;
     /**
@@ -414,8 +425,17 @@ export declare class Quarantine {
      * Refused for an item already reported (regulation 8 keeps it a year from
      * the report), for one on legal hold, and for one whose file is also here as
      * csam (`csamTwin`): that one decides about the file.
+     *
+     * A person can delete an item whose record cannot be opened, also a reported
+     * one once its year is over (the sweep keeps what it cannot read).
      */
     deleteUnreported(id: string, reason: string, actor: string): Promise<void>;
+    /**
+     * The items that cannot be opened and could be the csam copy of this one.
+     * What the register says of an item was written while its record opened, and
+     * which file it is about does not change: it can rule one out.
+     */
+    private unknownTwins;
     private writeRecord;
     /**
      * The fields a report needs (Schedule 1, "where available"), as one
@@ -583,6 +603,8 @@ export declare class Quarantine {
      * bytes. Throws `NcaLocalError` when it is missing or does not match: the
      * report is then not sent, rather than sent without its file.
      */
+    /** Why the file of an item can not be sent, now or later, if so. */
+    private whyNoMedia;
     private mediaFor;
     /**
      * The same uploader's other matches to attach to a `csam` report as other
@@ -661,6 +683,11 @@ export declare class Quarantine {
         result: NcaResult;
     }>;
     /**
+     * Keeps a report for an item whose record cannot be opened: beside the
+     * record, which is not touched.
+     */
+    private recordBeside;
+    /**
      * Record the NCA's reference for a submitted report. The item is then kept
      * at least a year from the report date, and the reference five years.
      */
@@ -682,6 +709,7 @@ export declare class Quarantine {
     putRegister(entry: RegisterEntry, actor: string): Promise<void>;
     /** Every case in the report register, oldest first. */
     register(actor: string): Promise<RegisterEntry[]>;
+    private registerEntries;
     /**
      * Delete what has passed its time: items a year after detection (or after
      * the report, if later), references five years after the report, and access

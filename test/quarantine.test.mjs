@@ -1001,6 +1001,134 @@ test("an item deleted without a report covers nothing any more", async () => {
   assert.equal(await blocker(), null);
 });
 
+/** Two readable items and one whose record another key sealed. */
+async function withDamaged() {
+  const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
+  const { client, quarantine } = storeAt(clock);
+  const put = (category, attachment_id, to = quarantine) =>
+    to.put({ detection: detection({ category, attachment_id }), content: Buffer.from("file"), subject: {} });
+  const old = await put("harmful-abusive-material", "6");
+  const wrongKey = new Quarantine({ client, bucket: "quarantine", key: Buffer.alloc(32, 9), now: () => new Date(clock.t) });
+  const damaged = await put("csam", "5", wrongKey);
+  const list = async () => {
+    let items;
+    await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
+    return items;
+  };
+  const quietly = async (work) => {
+    let result;
+    await errorsOf(async () => (result = await work()));
+    return result;
+  };
+  return {
+    clock, client, quarantine, wrongKey, old, damaged, list, quietly,
+    item: async (id) => (await list()).find((i) => i.id === id),
+  };
+}
+
+test("a person records the reference of an item whose record cannot be opened, and the record is not touched", async () => {
+  const d = await withDamaged();
+  const record = d.client.objects.get(`items/${d.damaged}/record`);
+  assert.match(d.quarantine.autoReportBlocker(await d.item(d.damaged)), /cannot be read/);
+  const report = { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" };
+  await assert.rejects(d.quietly(() => d.quarantine.recordReport(d.damaged, report, "system:x")));
+  const answer = await d.quietly(() => d.quarantine.recordReport(d.damaged, report, "admin:1"));
+  assert.equal(answer.report.reference, "NCA-7");
+  const item = await d.item(d.damaged);
+  assert.equal(item.report.reference, "NCA-7");
+  assert.ok(item.unreadable);
+  assert.equal(item.expires_at.slice(0, 10), "2027-11-05");
+  assert.equal(d.quarantine.autoReportBlocker(item), "already reported");
+  assert.deepEqual((await d.quarantine.references("admin:1")).map((r) => [r.id, r.reference]), [[d.damaged, "NCA-7"]]);
+  assert.equal(d.client.objects.get(`items/${d.damaged}/record`), record);
+
+  // With the right key the record opens again, and the report still counts.
+  for (const [name, bytes] of [...d.client.objects])
+    if (name === `items/${d.damaged}/by-hand`)
+      d.client.objects.set(name, seal(Buffer.alloc(32, 9), name, unseal(KEY, name, bytes)));
+  const again = await d.quietly(() => d.wrongKey.list("admin:1"));
+  const opened = again.find((i) => i.id === d.damaged);
+  assert.deepEqual([opened.unreadable, opened.report.reference, opened.detection.category], [undefined, "NCA-7", "csam"]);
+  await d.quietly(() => assert.rejects(d.wrongKey.submitToNca(d.damaged, "admin:1", NCA), /Already reported \(NCA-7\)/));
+});
+
+test("a person deletes an item whose record cannot be opened, with a reason; a reported one after its year", async () => {
+  const d = await withDamaged();
+  const remove = (reason, actor = "admin:1") =>
+    d.quietly(() => d.quarantine.deleteUnreported(d.damaged, reason, actor));
+  await assert.rejects(remove("not CSEA", "system:safety-auto"));
+  await assert.rejects(remove(" "), /1 to 500/);
+  await d.quietly(() => d.quarantine.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));
+  await assert.rejects(remove("over"), /one year/);
+  d.clock.t += 366 * DAY;
+  const swept = await d.quietly(() => d.quarantine.sweep());
+  assert.equal(swept.failed, 1, "the sweep keeps what it cannot read");
+  await remove("its year is over");
+  assert.ok(![...d.client.objects.keys()].some((name) => name.startsWith(`items/${d.damaged}/`)));
+
+  const other = await withDamaged();
+  await other.quietly(() => other.quarantine.deleteUnreported(other.damaged, "made with a wrong key in a test", "admin:1"));
+  const entry = (await other.quarantine.accessLog("admin:1", 50)).find((e) => e.action === "delete_unreported");
+  assert.deepEqual([entry.actor, entry.id], ["admin:1", other.damaged]);
+  assert.match(entry.detail, /^made with a wrong key in a test \(its record could not be opened\)$/);
+});
+
+test("a damaged item that was reported is not deleted as unreported, nor one on hold", async () => {
+  const d = await withDamaged();
+  const remove = () => d.quietly(() => d.quarantine.deleteUnreported(d.damaged, "x", "admin:1"));
+  d.client.objects.set(`items/${d.damaged}/submitted`, Buffer.from("not sealed"));
+  await assert.rejects(remove(), /record the reference first/);
+  const name = `references/${d.damaged}`;
+  const kept = { id: d.damaged, reference: "NCA-3", reported_at: "2026-11-05T09:00:00.000Z", expires_at: "2031-11-05T09:00:00.000Z" };
+  d.client.objects.set(name, seal(KEY, name, Buffer.from(JSON.stringify(kept))));
+  assert.equal((await d.item(d.damaged)).report.reference, "NCA-3");
+  await assert.rejects(remove(), /one year/);
+  d.clock.t += 366 * DAY;
+  d.client.objects.set(name, seal(KEY, name, Buffer.from(JSON.stringify({ ...kept, hold: { reason: "police" } }))));
+  await assert.rejects(remove(), /legal hold/);
+});
+
+test("nothing is settled by hand with a key that opens no record", async () => {
+  const d = await withDamaged();
+  const lost = new Quarantine({ client: d.client, bucket: "quarantine", key: Buffer.alloc(32, 1), now: () => new Date(d.clock.t) });
+  const before = [...d.client.objects.keys()].sort();
+  for (const work of [
+    () => lost.deleteUnreported(d.old, "x", "admin:1"),
+    () => lost.recordReport(d.old, { reference: "N", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"),
+  ])
+    await d.quietly(() => assert.rejects(work(), /Correct the key first/));
+  assert.deepEqual([...d.client.objects.keys()].sort(), before);
+});
+
+test("an item whose file alone is left and damaged can have its reference recorded", async () => {
+  const d = await withDamaged();
+  d.client.objects.delete(`items/${d.damaged}/record`);
+  await d.quietly(() => d.quarantine.recordReport(d.damaged, { reference: "NCA-7", reportedAt: "2026-11-05T09:00:00Z" }, "admin:1"));
+  assert.equal((await d.item(d.damaged)).report.reference, "NCA-7");
+});
+
+test("a damaged item stops the clearing of others only while the register cannot rule it out", async () => {
+  const clear = (d) => d.quietly(() => d.quarantine.deleteUnreported(d.old, "not CSEA", "system:safety-auto"));
+  const register = (d, item) =>
+    d.quarantine.putRegister({ id: "case-1", opened_at: "", updated_at: "", route: "image check", reporter: "", type: "A", allegation: "",
+      items: [{ quarantine_id: d.damaged, detected_at: "", outcome: "pending", ...item }] }, "system:x");
+  const cases = [
+    [undefined, false],
+    [{ category: "unknown" }, false],
+    [{ category: "csam", attachment_id: "6" }, false],
+    [{ category: "csam", attachment_id: "5" }, true],
+    [{ category: "csam" }, true],
+    [{ category: "harmful-abusive-material", attachment_id: "6" }, true],
+  ];
+  for (const [item, isCleared] of cases) {
+    const d = await withDamaged();
+    if (item) await register(d, item);
+    if (isCleared) await clear(d);
+    else await assert.rejects(clear(d), /cannot be read/, JSON.stringify(item));
+    assert.equal(!d.client.objects.has(`items/${d.old}/record`), isCleared);
+  }
+});
+
 test("a cover that cannot be noted does not stop the list", async () => {
   const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
   const put = () =>
@@ -1188,6 +1316,32 @@ test("NCA: with the file itself damaged, it is reported without the file, or its
     assert.equal(item.report.reference, "NCA-1");
     const { report } = item.submitted;
     assert.deepEqual((byHand ? report : report.fields)["4_content"].exif, { error: "the stored file cannot be read" });
+  }
+});
+
+test("NCA: while the file is damaged, further matches still go in a supplementary report that names it as missing", async () => {
+  for (const owed of ["file_not_sent", "media_missing"]) {
+    const r = await reportable();
+    await r.quarantine.submitToNca(r.id, "admin:1", r.config, {}, owed === "file_not_sent" ? { withoutFile: "refused" } : {});
+    if (owed === "media_missing") await r.quarantine.markMediaMissing(r.id, "NCA email", "admin:1");
+    r.client.objects.set(`items/${r.id}/content`, Buffer.from("not sealed"));
+    const send = () => errorsOf(() => r.quarantine.submitSupplementary(r.id, "system:auto-report", r.config));
+    await assert.rejects(send(), /stored file could not be opened/, "nothing else to send");
+    const other = await r.quarantine.put({
+      detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }),
+      content: Buffer.from("another"),
+      subject: {},
+    });
+    await send();
+    const item = await r.item();
+    assert.match(item.supplementary[0].reason, /^further matches from the same uploader/);
+    assert.ok(item.report[owed], "the file is still owed");
+    assert.equal(item.nca.error, undefined);
+    const name = `items/${r.id}/submitted-1`;
+    const { report } = JSON.parse(unseal(KEY, name, r.client.objects.get(name)).toString("utf8"));
+    assert.deepEqual(report.files.map((f) => f.name.replace(/^other-match-1-.*/, "other")), ["quark-report.json", "other"]);
+    assert.match(JSON.stringify(report.payload), /The reported file is NOT attached: the stored file could not be opened/);
+    assert.equal((await r.quarantine.list("admin:1")).find((i) => i.id === other).included_in.item, r.id);
   }
 });
 
