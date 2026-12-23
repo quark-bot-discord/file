@@ -1,6 +1,14 @@
 /** The address in Arachnid Shield's own client and API spec. */
 const DEFAULT_BASE_URL = "https://shield.projectarachnid.com/";
 const NO_MATCH = "no-known-match";
+/** Plain http would show the credentials and the hashes to the network. */
+function isPrivate({ protocol, hostname }) {
+    return (protocol === "https:" ||
+        (protocol === "http:" &&
+            (hostname === "localhost" ||
+                hostname === "[::1]" ||
+                /^127(\.\d+){3}$/.test(hostname))));
+}
 /**
  * Looks PDQ hashes up in Project Arachnid Shield (Canadian Centre for Child
  * Protection). Only the hash is sent: `POST /v1/pdq` with
@@ -12,7 +20,10 @@ export class ArachnidShieldMatcher {
     constructor({ username, password, baseUrl = DEFAULT_BASE_URL, timeoutMs = 8000, batchWindowMs = 25, batchSize = 100, }) {
         this.name = "arachnid-shield";
         this.queue = new Map();
-        this.url = new URL("/v1/pdq", baseUrl).toString();
+        const url = new URL("/v1/pdq", baseUrl);
+        this.url = url.toString();
+        if (!isPrivate(url))
+            this.refused = `the address of Arachnid Shield (ARACHNID_SHIELD_URL) must be https, not ${url.protocol}//${url.host}`;
         this.authorization =
             "Basic " + Buffer.from(`${username}:${password}`).toString("base64");
         this.timeoutMs = timeoutMs;
@@ -20,6 +31,8 @@ export class ArachnidShieldMatcher {
         this.batchSize = batchSize;
     }
     lookup(hash) {
+        if (this.refused)
+            return Promise.reject(new Error(this.refused));
         const key = hash.toString("base64");
         return new Promise((resolve, reject) => {
             const waiting = this.queue.get(key);

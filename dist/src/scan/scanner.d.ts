@@ -110,7 +110,19 @@ export interface DetectionEvidence {
      * caller holds it. Called only on a match. Errors are recorded, not thrown.
      */
     relevantData?: () => unknown | Promise<unknown>;
+    /**
+     * Reads the file again from where it is stored. With it, a file the
+     * quarantine did not take is not held in memory between tries.
+     */
+    reload?: () => Promise<Buffer | undefined>;
+    /**
+     * Called once the file is in quarantine, now or after later tries: from
+     * then on no other copy of it is needed.
+     */
+    onKept?: (id: string) => void | Promise<void>;
 }
+/** What became of a file that was not checked this time. */
+export type UncheckedOutcome = "stored" | "withheld" | "returned" | "returned_checked_before";
 export declare class Scanner {
     matcher: Matcher;
     hasher: (image: Buffer) => Promise<PdqResult>;
@@ -129,8 +141,15 @@ export declare class Scanner {
     private active;
     private waiting;
     private cache;
-    private reported;
-    private lastComplaint;
+    /** Matches with nothing left to do for their file, and the item if kept. */
+    private finished;
+    /** Matches somebody has been told of. */
+    private alerted;
+    /** Matches being reported at this moment. */
+    private reporting;
+    private open;
+    private work;
+    private complaints;
     constructor({ matcher, hasher, frameHasher, maxFrames, quarantine, maxBytes, concurrency, maxWaiting, maxWaitMs, readTimeoutMs, failClosed, onDetection, onQuarantined, alertWebhook, }: {
         matcher: Matcher;
         /** Computes the hash of one frame. Only replaced in tests. */
@@ -138,7 +157,7 @@ export declare class Scanner {
         /** Computes the hash of each frame. Only replaced in tests. */
         frameHasher?: (image: Buffer, maxFrames: number) => Promise<PdqFrames>;
         /**
-         * Frames of an animated GIF or WebP that are checked. Past this many,
+         * Pictures of one file (frames, pages) that are checked. Past this many,
          * this many are checked, spread evenly from the first to the last.
          */
         maxFrames?: number;
@@ -176,7 +195,11 @@ export declare class Scanner {
      * Check one whole file held in memory. Every frame of an animation is
      * checked, up to `maxFrames`. Never throws.
      */
-    check(file: Buffer): Promise<Verdict>;
+    check(file: Buffer, stage?: ScanStage): Promise<Verdict>;
+    private verdictOn;
+    private notHashed;
+    /** Count a verdict, and say in the log when there is none. */
+    private noted;
     /** One hash looked up, through the cache. Throws if the matcher fails. */
     private lookupOne;
     /**
@@ -193,11 +216,11 @@ export declare class Scanner {
     private acquire;
     private release;
     /**
-     * Say why a file that never passed a check is being withheld because this
-     * check could not run either (at most once a minute, like the others).
+     * Count a file that was not checked this time, by what became of it, and
+     * say so in the log.
      */
-    noteUnchecked(reason: string): void;
-    /** A loud log line, at most once a minute. */
+    noteUnchecked(reason: string, stage?: ScanStage, outcome?: UncheckedOutcome): void;
+    /** A loud log line, at most one of its kind a minute. */
     private complain;
     /**
      * Hash a built-in image and make one authenticated lookup with it, and log
@@ -207,15 +230,37 @@ export declare class Scanner {
      * answers 401 to wrong credentials); the image is a 1x1 PNG.
      */
     selfTest(app?: string): Promise<boolean>;
+    /** Something `settled` waits for. */
+    track<T>(work: Promise<T>): Promise<T>;
     /**
-     * Record a match: a log line, the quarantine, the caller's callback, and the
-     * alert webhook. The alert carries identifiers and hashes only: never the
-     * file, a link to it, or anything about the person beyond their id.
+     * For the host's shutdown: resolves when every match found so far has been
+     * dealt with (the alert, the quarantine, the stored copy), or after
+     * `waitMs`. A file that waits for another try is tried now. Resolves with
+     * the number of matches whose file is not in quarantine, each logged.
+     */
+    settled(waitMs?: number): Promise<number>;
+    /**
+     * Record a match: a log line, a count, the caller's callback and the alert
+     * webhook first, then the quarantine. The alert carries identifiers and
+     * hashes only: never the file, a link to it, or anything about the person
+     * beyond their id.
      *
-     * Resolves with the quarantine id, or undefined when nothing was kept
-     * (no quarantine configured, a repeat, or the write failed: each logged).
-     * Never rejects.
+     * Resolves with the quarantine id, or undefined when nothing was kept (no
+     * quarantine configured, a repeat, or the write failed: each logged). A
+     * file the quarantine did not take is tried again for 12 hours, within
+     * limits; past them a later copy of it is taken in. Never rejects.
      */
     report(detection: Detection, evidence?: DetectionEvidence): Promise<string | undefined>;
+    private handleMatch;
+    private finish;
+    /** One try to put a matched file in quarantine; plans the next if it fails. */
+    private keep;
+    private afterKept;
+    private relevantData;
+    /** A try failed: wait for the next one, or give the file up. */
+    private notKept;
     private alert;
+    /** Post to the alert webhook. False when it was not delivered; logged. */
+    private say;
+    private post;
 }

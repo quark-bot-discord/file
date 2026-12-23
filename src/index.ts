@@ -18,7 +18,8 @@ import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
 import { FileWithheld, Scanner, scannerFromEnv } from "./scan/index.js";
-import type { DetectionEvidence, Verdict } from "./scan/index.js";
+import { count } from "./scan/counts.js";
+import type { Detection, DetectionEvidence, Verdict } from "./scan/index.js";
 import https from "https";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 const httpsAgent = new https.Agent({
@@ -72,6 +73,18 @@ function isExpiredLink(url: string) {
   return expires ? parseInt(expires, 16) * 1000 < Date.now() : false;
 }
 
+/** The store says that the object is not there. */
+const isMissing = (error: any) =>
+  error?.name === "NotFound" ||
+  error?.name === "NoSuchKey" ||
+  error?.$metadata?.httpStatusCode === 404;
+
+async function collect(stream: AsyncIterable<Buffer>): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
 /** An error from the store: worth another try unless the request was refused. */
 function fromStore(error: any) {
   const status = error?.$metadata?.httpStatusCode;
@@ -93,6 +106,8 @@ export {
 };
 export {
   ArachnidShieldMatcher,
+  onScanCount,
+  scanCounts,
   scanCredentialsSet,
   scannerFromEnv,
 } from "./scan/index.js";
@@ -112,6 +127,8 @@ export type {
   DetectionEvidence,
   Match,
   Matcher,
+  ScanCountListener,
+  ScanCountName,
   ScanStage,
   Verdict,
   WithheldReason,
@@ -126,9 +143,14 @@ const KEY_VERSION_METADATA = "kv";
 /**
  * S3 user-metadata key on a marker object: an empty object stored in place of
  * a file that matched at download, holding the reason, so the log written when
- * the message is deleted can say why there is no file.
+ * the message is deleted can say why there is no file. On an object that is
+ * not empty it withholds the file the same way: those bytes stay until the
+ * quarantine has them.
  */
 const WITHHELD_METADATA = "withheld";
+
+/** Stored copies this process knows to be withheld, whatever the store says. */
+const MAX_WITHHELD_NAMES = 10_000;
 
 /** S3 user-metadata key set to "clear" on a file that passed the check when stored. */
 const SCAN_METADATA = "scan";
@@ -152,6 +174,10 @@ export default class FileStorage {
   uploadConnections: NodeHttpHandler;
   /** Every wait between tries goes through this. */
   wait: (ms: number) => Promise<void> = sleep;
+  /** Nothing is checked for want of credentials: said in the counts. */
+  private noCredentials = false;
+  /** Object names of matched files, and their category. */
+  private withheldNames = new Map<string, string>();
 
   constructor({
     s3Url,
@@ -193,6 +219,7 @@ export default class FileStorage {
     this.downloadIp = downloadIp;
 
     this.scanner = scanner === null ? undefined : (scanner ?? scannerFromEnv());
+    this.noCredentials = scanner !== null && !this.scanner;
 
     this.encryptionSecret =
       encryptionSecret || process.env.FILE_ENCRYPTION_SECRET || undefined;
@@ -416,6 +443,15 @@ export default class FileStorage {
       extendedExpiration,
     );
 
+    const names = this.planNames(
+      attachment_id,
+      channel_id,
+      guild_id,
+      quark_premium,
+      key,
+      extendedExpiration,
+    );
+
     // Keyed objects (assets) stay on version 1: asset-storage-node hands their
     // keys to its readers by calling getEncryptionKeys itself, and that path
     // does not read the version.
@@ -460,20 +496,12 @@ export default class FileStorage {
               // the marker left when an earlier download of it matched (a
               // message edit downloads every attachment again).
               if (scanned.verdict.status === "error" && key == null) {
-                let marked;
+                let marked: string | undefined;
                 try {
-                  marked =
-                    (await this.withheldMarker(fileName)) ??
-                    (await this.withheldMarker(
-                      this.getFileName(
-                        attachment_id,
-                        channel_id,
-                        guild_id,
-                        !quark_premium,
-                        key,
-                        extendedExpiration,
-                      ),
-                    ));
+                  for (const name of names)
+                    marked ??=
+                      this.withheldNames.get(name) ??
+                      (await this.withheldMarker(name));
                 } catch (error) {
                   scanned.stream.destroy();
                   throw fromStore(error);
@@ -500,7 +528,13 @@ export default class FileStorage {
         });
         // A checked image is whole in memory: not kept for the next try's wait.
         stream = null;
-        return await upload;
+        const stored = await upload;
+        if (scan.verdict?.status === "error")
+          scanner?.noteUnchecked(scan.verdict.reason, "store", "stored");
+        else this.noteNoCredentials("store", "stored");
+        if (scan.verdict?.status === "clear")
+          this.withheldNames.delete(fileName);
+        return stored;
       } catch (error) {
         const verdict = scan.verdict;
         if (
@@ -511,49 +545,17 @@ export default class FileStorage {
           // Nothing is stored. For a message attachment, leave a marker so the
           // delete log can say why. Assets are read by other code that does not
           // know about markers, so they simply stay absent.
-          if (key == null) {
-            await this.s3Files
-              .send(
-                new PutObjectCommand({
-                  Bucket: `${this.s3Url}${this.s3FileBucket}`,
-                  Key: fileName,
-                  Body: "",
-                  Metadata: { [WITHHELD_METADATA]: verdict.category },
-                }),
-              )
-              .catch((markerError: Error) =>
-                console.error(
-                  `[FILE SCAN] could not write marker ${fileName}: ${markerError.message}`,
-                ),
-              );
-          }
-          void scanner.report(
-            {
-              time: new Date().toISOString(),
-              stage: "store",
-              source: key == null ? "bot" : "assets",
-              provider: verdict.provider,
-              category: verdict.category,
-              match_type: verdict.matchType,
-              pdq: verdict.hash,
-              frame: verdict.frame,
-              reference: verdict.reference,
-              match_details: verdict.details,
-              guild_id: String(guild_id),
-              channel_id: String(channel_id),
-              attachment_id: String(attachment_id),
-              user_id: context?.user_id ?? assetUser(key, channel_id),
-              object: fileName,
-              context,
-              hashes: verdict.hashes,
-              frames: verdict.frames,
-            },
-            {
-              ...evidence,
-              content: scan.file,
-              declaredBytes: declaredBytes(key, file_size),
-            },
-          );
+          await this.withholdMatch(scanner, verdict, "store", {
+            guild_id,
+            channel_id,
+            attachment_id,
+            file_size,
+            key,
+            context,
+            evidence,
+            content: scan.file,
+            names,
+          });
         }
 
         const failure = error as { retryable?: boolean; retryAfterMs?: number };
@@ -618,19 +620,13 @@ export default class FileStorage {
     /** As for downloadFile. */
     evidence?: Omit<DetectionEvidence, "content">,
   ) {
-    // The name says which plan the server had when the file was saved. An
-    // asset is read under the name in its row and no other.
-    const plans =
-      key == null ? [quark_premium, !quark_premium] : [quark_premium];
-    const names = plans.map((premium) =>
-      this.getFileName(
-        attachment_id,
-        channel_id,
-        guild_id,
-        premium,
-        key,
-        extendedExpiration,
-      ),
+    const names = this.planNames(
+      attachment_id,
+      channel_id,
+      guild_id,
+      quark_premium,
+      key,
+      extendedExpiration,
     );
 
     const { raw, fileName } = await this.fetchStored(
@@ -638,10 +634,13 @@ export default class FileStorage {
       key == null && isRecentSnowflake(attachment_id),
     );
 
-    // A marker, not a file: it matched when it was downloaded and was never
-    // stored. Honoured even with no scanner configured.
-    const withheld = raw.Metadata?.[WITHHELD_METADATA];
-    if (withheld) {
+    // It matched before. Honoured even with no scanner configured. A marker
+    // is empty; a file that is still there is one the quarantine did not have
+    // when it was last looked at, so it is checked, and reported, once more.
+    const withheld =
+      raw.Metadata?.[WITHHELD_METADATA] ?? this.withheldNames.get(fileName);
+    const scanner = this.scanner;
+    if (withheld && !(scanner && raw.ContentLength)) {
       // @ts-ignore the Node body is a Readable
       raw.Body?.destroy?.();
       throw new FileWithheld(withheld, "store");
@@ -668,6 +667,7 @@ export default class FileStorage {
       // connection in the shared pool until the socket timed out.
       // @ts-ignore the Node body is a Readable
       raw.Body.destroy?.();
+      if (withheld) throw new FileWithheld(withheld, "reupload");
       throw error;
     }
 
@@ -692,8 +692,9 @@ export default class FileStorage {
      * ordinary rejection the existing `catch` around every call already
      * handles.
      */
-    if (!this.scanner) {
+    if (!scanner) {
       await primeStream(stream);
+      this.noteNoCredentials("reupload", "returned");
 
       return {
         stream,
@@ -705,57 +706,51 @@ export default class FileStorage {
     // Checked again here because the database of known material grows: a
     // file that was clear when stored may match by the time it is re-uploaded.
     // Reading the first bytes also does what primeStream does above.
-    const scanned = await this.scanner.scanStream(
-      stream,
-      file_size,
-      "reupload",
-    );
+    const scanned = await scanner
+      .scanStream(stream, file_size, "reupload")
+      .catch((error: Error) => {
+        throw withheld ? new FileWithheld(withheld, "reupload") : error;
+      });
     const verdict = scanned.verdict;
-
-    if (verdict.status === "match") {
+    const drop = () => {
       scanned.stream.destroy();
       // @ts-ignore the Node body is a Readable
       raw.Body.destroy?.();
-      void this.scanner.report(
-        {
-          time: new Date().toISOString(),
-          stage: "reupload",
-          source: key == null ? "bot" : "assets",
-          provider: verdict.provider,
-          category: verdict.category,
-          match_type: verdict.matchType,
-          pdq: verdict.hash,
-          frame: verdict.frame,
-          reference: verdict.reference,
-          match_details: verdict.details,
-          guild_id: String(guild_id),
-          channel_id: String(channel_id),
-          attachment_id: String(attachment_id),
-          user_id: context?.user_id ?? assetUser(key, channel_id),
-          object: fileName,
-          context,
-          hashes: verdict.hashes,
-          frames: verdict.frames,
-        },
-        {
-          ...evidence,
-          content: scanned.file,
-          declaredBytes: declaredBytes(key, file_size),
-        },
-      );
+    };
+
+    if (verdict.status === "match") {
+      drop();
+      await this.withholdMatch(scanner, verdict, "reupload", {
+        guild_id,
+        channel_id,
+        attachment_id,
+        file_size,
+        key,
+        context,
+        evidence,
+        content: scanned.file,
+        names: [fileName, ...names.filter((name) => name !== fileName)],
+      });
       throw new FileWithheld(verdict.category, "reupload");
     }
 
-    if (
-      verdict.status === "error" &&
-      this.scanner.failClosed &&
-      raw.Metadata?.[SCAN_METADATA] !== "clear"
-    ) {
-      scanned.stream.destroy();
-      // @ts-ignore the Node body is a Readable
-      raw.Body.destroy?.();
-      this.scanner.noteUnchecked(verdict.reason);
-      throw new FileWithheld("unchecked", "reupload");
+    if (withheld) {
+      drop();
+      throw new FileWithheld(withheld, "reupload");
+    }
+
+    if (verdict.status === "error") {
+      const passed = raw.Metadata?.[SCAN_METADATA] === "clear";
+      if (scanner.failClosed && !passed) {
+        drop();
+        scanner.noteUnchecked(verdict.reason);
+        throw new FileWithheld("unchecked", "reupload");
+      }
+      scanner.noteUnchecked(
+        verdict.reason,
+        "reupload",
+        passed ? "returned_checked_before" : "returned",
+      );
     }
 
     return {
@@ -765,8 +760,252 @@ export default class FileStorage {
     };
   }
 
+  /**
+   * The names a file can be stored under. The name says which plan the server
+   * had when the file was saved; the plan it has now comes first. An asset is
+   * read under the name in its row and no other.
+   */
+  private planNames(
+    attachment_id: string,
+    channel_id: string,
+    guild_id: string,
+    quark_premium: boolean,
+    key: string | null,
+    extendedExpiration: boolean,
+  ) {
+    const plans =
+      key == null ? [quark_premium, !quark_premium] : [quark_premium];
+    return plans.map((premium) =>
+      this.getFileName(
+        attachment_id,
+        channel_id,
+        guild_id,
+        premium,
+        key,
+        extendedExpiration,
+      ),
+    );
+  }
+
+  private noteNoCredentials(
+    stage: "store" | "reupload",
+    outcome: "stored" | "returned",
+  ) {
+    if (this.noCredentials && !this.scanner)
+      count("unchecked", { stage, outcome, reason: "no_credentials" });
+  }
+
+  /**
+   * A file matched: report it, and see to it that no stored copy of it is
+   * handed out again. The order matters. The report comes first: it makes the
+   * match known before anything here can fail. Then the stored copies are
+   * marked as withheld with their bytes left in place, since they may be the
+   * only evidence. When the quarantine has the file, they are emptied.
+   *
+   * Resolves when the copies are marked. `settled` waits for the rest.
+   */
+  private async withholdMatch(
+    scanner: Scanner,
+    verdict: Extract<Verdict, { status: "match" }>,
+    stage: "store" | "reupload",
+    file: {
+      guild_id: string;
+      channel_id: string;
+      attachment_id: string;
+      file_size: number;
+      key: string | null;
+      context?: Record<string, string>;
+      evidence?: Omit<DetectionEvidence, "content">;
+      content?: Buffer;
+      /** The name it has or would have had, then the other plan's. */
+      names: string[];
+    },
+  ) {
+    // Without the bytes: what is kept for later tries must not hold them.
+    const { content, evidence, names, context, key, ...ids } = file;
+    const [object] = names;
+    const { category } = verdict;
+    if (key == null)
+      for (const name of names) {
+        if (this.withheldNames.size >= MAX_WITHHELD_NAMES)
+          this.withheldNames.clear();
+        this.withheldNames.set(name, category);
+      }
+
+    /** The copies that still have their bytes. */
+    let whole = names;
+    let marked: Promise<void> = Promise.resolve();
+    const detection: Detection = {
+      time: new Date().toISOString(),
+      stage,
+      source: key == null ? "bot" : "assets",
+      provider: verdict.provider,
+      category,
+      match_type: verdict.matchType,
+      pdq: verdict.hash,
+      frame: verdict.frame,
+      reference: verdict.reference,
+      match_details: verdict.details,
+      guild_id: String(ids.guild_id),
+      channel_id: String(ids.channel_id),
+      attachment_id: String(ids.attachment_id),
+      user_id: context?.user_id ?? assetUser(key, ids.channel_id),
+      object,
+      context,
+      hashes: verdict.hashes,
+      frames: verdict.frames,
+    };
+    void scanner.report(detection, {
+      ...evidence,
+      content,
+      declaredBytes: declaredBytes(key, ids.file_size),
+      reload:
+        stage === "reupload" ? () => this.readAgain(object, ids) : undefined,
+      onKept: () =>
+        marked.then(() => this.emptyStored(whole, category, key != null)),
+    });
+    if (key != null) return;
+
+    marked = scanner.track(
+      this.withRetries(async () => {
+        whole = await this.markStored(names, category, stage);
+      }).catch((error: Error) =>
+        console.error(
+          `[FILE SCAN] could not mark ${object} as withheld in the store; this process withholds it: ${error.message}`,
+        ),
+      ),
+    );
+    await marked;
+  }
+
+  /** Three tries, with the waits of a copy. */
+  private async withRetries(work: () => Promise<void>) {
+    for (const wait of COPY_RETRY_WAITS) {
+      try {
+        return await work();
+      } catch {
+        await this.wait(wait);
+      }
+    }
+    return work();
+  }
+
+  /**
+   * Mark each stored copy as withheld, bytes in place. Where there is none, a
+   * marker is written: under both names after a re-upload, else under the
+   * first. Resolves with the names of the copies that have their bytes.
+   */
+  private async markStored(
+    names: string[],
+    category: string,
+    stage: "store" | "reupload",
+  ): Promise<string[]> {
+    const whole: string[] = [];
+    for (const name of names) {
+      const stored = await this.stored(name);
+      if (!stored) {
+        if (stage === "reupload" || name === names[0])
+          await this.putMarker(name, category);
+        continue;
+      }
+      if (stored.bytes !== 0) whole.push(name);
+      if (stored.metadata[WITHHELD_METADATA]) continue;
+      const raw = await this.fetchFileRaw(
+        `${this.s3Url}${this.s3FileBucket}`,
+        name,
+      );
+      const { [SCAN_METADATA]: _clear, ...kept } = raw.Metadata ?? {};
+      await this.putMarker(
+        name,
+        category,
+        // @ts-ignore the Node body is a Readable
+        await collect(raw.Body),
+        kept,
+      );
+    }
+    return whole;
+  }
+
+  /**
+   * The quarantine has the file: leave an empty marker in place of each stored
+   * copy, or nothing for an asset, whose readers do not know about markers.
+   */
+  private async emptyStored(names: string[], category: string, asset: boolean) {
+    for (const name of names)
+      await this.withRetries(async () => {
+        if (asset) await this.deleteFile(name);
+        else await this.putMarker(name, category);
+      });
+  }
+
+  private async putMarker(
+    Key: string,
+    category: string,
+    Body: Buffer | string = "",
+    metadata: Record<string, string> = {},
+  ) {
+    await this.s3Files.send(
+      new PutObjectCommand({
+        Bucket: `${this.s3Url}${this.s3FileBucket}`,
+        Key,
+        Body,
+        Metadata: { ...metadata, [WITHHELD_METADATA]: category },
+      }),
+    );
+  }
+
+  /** The original bytes of a stored file, for the quarantine only. */
+  private async readAgain(
+    name: string,
+    file: {
+      guild_id: string;
+      channel_id: string;
+      attachment_id: string;
+      file_size: number;
+    },
+  ): Promise<Buffer | undefined> {
+    let raw;
+    try {
+      raw = await this.fetchFileRaw(`${this.s3Url}${this.s3FileBucket}`, name);
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw error;
+    }
+    const { key, iv } = this.getEncryptionKeys(
+      file.guild_id,
+      file.channel_id,
+      file.attachment_id,
+      file.file_size,
+      raw.Metadata?.[KEY_VERSION_METADATA] === "2" ? 2 : 1,
+    );
+    if (!raw.ContentLength) {
+      // @ts-ignore the Node body is a Readable
+      raw.Body?.destroy?.();
+      return undefined;
+    }
+    // @ts-ignore this works
+    return collect(_fetchFile(raw.Body, key, iv) as Readable);
+  }
+
+  /**
+   * For the host's shutdown: resolves when every match found so far has been
+   * dealt with (see `Scanner.settled`), or after `waitMs`. Resolves with the
+   * number of matches whose file is not in quarantine. Nothing to wait for
+   * without a scanner.
+   */
+  async settled(waitMs?: number): Promise<number> {
+    return (await this.scanner?.settled(waitMs)) ?? 0;
+  }
+
   /** The reason on a marker object, or undefined if there is no marker. */
   async withheldMarker(fileName: string): Promise<string | undefined> {
+    return (await this.stored(fileName))?.metadata[WITHHELD_METADATA];
+  }
+
+  /** What the store says of an object, or undefined if it is not there. */
+  private async stored(
+    fileName: string,
+  ): Promise<{ metadata: Record<string, string>; bytes?: number } | undefined> {
     try {
       const head = await this.s3Files.send(
         new HeadObjectCommand({
@@ -774,13 +1013,9 @@ export default class FileStorage {
           Key: fileName,
         }),
       );
-      return head.Metadata?.[WITHHELD_METADATA];
-    } catch (error: any) {
-      if (
-        error?.name === "NotFound" ||
-        error?.$metadata?.httpStatusCode === 404
-      )
-        return undefined;
+      return { metadata: head.Metadata ?? {}, bytes: head.ContentLength };
+    } catch (error) {
+      if (isMissing(error)) return undefined;
       throw error;
     }
   }

@@ -9,8 +9,10 @@ export interface FoundCopy {
     /** The original size, when the copy recorded it. */
     size: number | null;
     keyVersion: 1 | 2;
-    /** A marker left when the image check matched at download: no file. */
+    /** The image check matched: a marker with no file, unless `hasFile`. */
     withheld: string | null;
+    /** Withheld, but its bytes are still there: the quarantine may not have them. */
+    hasFile?: boolean;
 }
 /** `.../attachments/<channel_id>/<attachment_id>/<filename>` */
 export declare function attachmentFromUrl(url: string): {

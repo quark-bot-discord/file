@@ -117,6 +117,13 @@ export interface QuarantineRecord {
     }>;
     /** How it came to Quark when not from the image check. */
     intake?: Intake;
+    /**
+     * Set when the item's own record was never written (the process ended, or
+     * the store went away, after the file and before the record) and this one
+     * stands in for it: what it says about the match and the person is empty.
+     * The alert and the log line that name the item's id say where it was.
+     */
+    incomplete?: string;
     /** Automatic reporting to the NCA (`autoReportBlocker`). */
     nca?: {
         /** Set by an admin: do not report automatically, and why. */
@@ -261,6 +268,11 @@ export interface PutInput {
     relevantData?: unknown;
     relevantDataError?: string;
     intake?: Intake;
+    /**
+     * From `newId`, so that the item can be named before it is written, and a
+     * second try completes the first in place of leaving two.
+     */
+    id?: string;
 }
 /** The part of an S3 client this needs; tests pass a map. */
 export interface ObjectClient {
@@ -292,6 +304,12 @@ export declare class Quarantine {
     private listNames;
     /** Append to the access log. A failure here fails the access. */
     logAccess(entry: Omit<AccessEntry, "time">): Promise<void>;
+    /**
+     * Append to the access log after a change that has been made. A failure must
+     * not make the caller believe that the change was not: it goes to the
+     * ordinary log, which then has the entry's place.
+     */
+    private logDone;
     /** The access log, newest first, up to `limit` entries. */
     accessLog(actor: string, limit?: number): Promise<AccessEntry[]>;
     /**
@@ -307,11 +325,22 @@ export declare class Quarantine {
      * once. False if the key changed since `setAt` or it was already sent.
      */
     markNcaKeyReminder(setAt: string, days: number): Promise<boolean>;
-    /** Keep a matched file and its data. Resolves with the item's id. */
+    /** The id for an item that is about to be put. */
+    newId(): string;
+    /**
+     * Keep a matched file and its data. Resolves with the item's id once the
+     * file and its record are written.
+     */
     put(input: PutInput): Promise<string>;
     private readRecord;
-    private recordIds;
-    /** Every item, newest first, without the relevant data or the file. */
+    /** Every item's id, and whether its record is there. */
+    private items;
+    /** The items to list: those with a record, and those that will get none. */
+    private itemIds;
+    /**
+     * Every item, newest first, without the relevant data or the file. One whose
+     * record was never written is there with `incomplete` set.
+     */
     list(actor: string): Promise<QuarantineSummary[]>;
     /** One item's record, with its relevant data and the report as submitted. Not the file. */
     get(id: string, actor: string): Promise<QuarantineItem>;
@@ -554,12 +583,15 @@ export declare class Quarantine {
     /**
      * Delete what has passed its time: items a year after detection (or after
      * the report, if later), references five years after the report, and access
-     * log entries five years old. Run daily by the bots. Each deletion is logged.
+     * log entries five years old. Run daily by the bots. Each deletion is
+     * logged. What cannot be read is kept, since it may be on hold or reported,
+     * logged as an error and counted in `failed`; the others are still swept.
      */
     sweep(actor?: string): Promise<{
         items: number;
         references: number;
         accessEntries: number;
+        failed: number;
     }>;
 }
 /** What an app adds to the report that the quarantine does not hold. */

@@ -207,3 +207,31 @@ test("file/attachments: finds, reads back (with and without the recorded size) a
   assert.deepEqual(await files.delete(ref), [name]);
   assert.deepEqual(await files.find(ref), []);
 });
+
+test("file/attachments: a withheld copy that still has its bytes can be read for the quarantine, a marker cannot", async () => {
+  const { AttachmentStore } = await import("../dist/src/attachments/index.js");
+  const store = new Map();
+  await save(storage(store, undefined));
+  const [object] = store.values();
+  object.Metadata = { ...object.Metadata, withheld: "csam" };
+  const client = {
+    async send(command) {
+      const stored = store.get(command.input.Key);
+      if (!stored) throw Object.assign(new Error("NotFound"), { name: "NotFound" });
+      return {
+        Metadata: stored.Metadata,
+        ContentLength: stored.body.length,
+        Body: Readable.from([stored.body]),
+      };
+    },
+  };
+  const ref = { guildId: ids[0], channelId: ids[1], attachmentId: ids[2] };
+  const files = new AttachmentStore(client, "b");
+  const [found] = await files.find(ref);
+  assert.equal(found.withheld, "csam");
+  assert.equal(found.hasFile, true);
+  assert.deepEqual((await files.read(ref)).bytes, original);
+  object.body = Buffer.alloc(0);
+  assert.equal((await files.find(ref))[0].hasFile, undefined);
+  assert.deepEqual(await files.read(ref), { bytes: null, tried: [], copies: 0 });
+});

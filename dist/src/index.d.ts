@@ -9,10 +9,10 @@ import { FileWithheld, Scanner } from "./scan/index.js";
 import type { DetectionEvidence } from "./scan/index.js";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 export { checkMaxAttachmentSize, sortFiles, NoSuchKey, _fetchFile, _downloadFile, FileWithheld, Scanner, };
-export { ArachnidShieldMatcher, scanCredentialsSet, scannerFromEnv, } from "./scan/index.js";
+export { ArachnidShieldMatcher, onScanCount, scanCounts, scanCredentialsSet, scannerFromEnv, } from "./scan/index.js";
 export { Quarantine, QuarantineNotFound, quarantineFromEnv, reportFieldsOf, } from "./quarantine/index.js";
 export type { QuarantineRecord, QuarantineSubject, QuarantineSummary, } from "./quarantine/index.js";
-export type { Detection, DetectionEvidence, Match, Matcher, ScanStage, Verdict, WithheldReason, } from "./scan/index.js";
+export type { Detection, DetectionEvidence, Match, Matcher, ScanCountListener, ScanCountName, ScanStage, Verdict, WithheldReason, } from "./scan/index.js";
 export default class FileStorage {
     downloadIp?: string;
     encryptionSecret?: string;
@@ -24,6 +24,10 @@ export default class FileStorage {
     uploadConnections: NodeHttpHandler;
     /** Every wait between tries goes through this. */
     wait: (ms: number) => Promise<void>;
+    /** Nothing is checked for want of credentials: said in the counts. */
+    private noCredentials;
+    /** Object names of matched files, and their category. */
+    private withheldNames;
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
         s3Url: string;
         s3FileBucket: string;
@@ -99,8 +103,50 @@ export default class FileStorage {
         size: number | undefined;
         name: string;
     }>;
+    /**
+     * The names a file can be stored under. The name says which plan the server
+     * had when the file was saved; the plan it has now comes first. An asset is
+     * read under the name in its row and no other.
+     */
+    private planNames;
+    private noteNoCredentials;
+    /**
+     * A file matched: report it, and see to it that no stored copy of it is
+     * handed out again. The order matters. The report comes first: it makes the
+     * match known before anything here can fail. Then the stored copies are
+     * marked as withheld with their bytes left in place, since they may be the
+     * only evidence. When the quarantine has the file, they are emptied.
+     *
+     * Resolves when the copies are marked. `settled` waits for the rest.
+     */
+    private withholdMatch;
+    /** Three tries, with the waits of a copy. */
+    private withRetries;
+    /**
+     * Mark each stored copy as withheld, bytes in place. Where there is none, a
+     * marker is written: under both names after a re-upload, else under the
+     * first. Resolves with the names of the copies that have their bytes.
+     */
+    private markStored;
+    /**
+     * The quarantine has the file: leave an empty marker in place of each stored
+     * copy, or nothing for an asset, whose readers do not know about markers.
+     */
+    private emptyStored;
+    private putMarker;
+    /** The original bytes of a stored file, for the quarantine only. */
+    private readAgain;
+    /**
+     * For the host's shutdown: resolves when every match found so far has been
+     * dealt with (see `Scanner.settled`), or after `waitMs`. Resolves with the
+     * number of matches whose file is not in quarantine. Nothing to wait for
+     * without a scanner.
+     */
+    settled(waitMs?: number): Promise<number>;
     /** The reason on a marker object, or undefined if there is no marker. */
     withheldMarker(fileName: string): Promise<string | undefined>;
+    /** What the store says of an object, or undefined if it is not there. */
+    private stored;
     /**
      * The first of `names` that exists. A message deleted just after it was
      * posted may be asked for while its file is still being copied or checked,

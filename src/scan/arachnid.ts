@@ -4,6 +4,17 @@ import type { Match, Matcher } from "./scanner.js";
 const DEFAULT_BASE_URL = "https://shield.projectarachnid.com/";
 const NO_MATCH = "no-known-match";
 
+/** Plain http would show the credentials and the hashes to the network. */
+function isPrivate({ protocol, hostname }: URL) {
+  return (
+    protocol === "https:" ||
+    (protocol === "http:" &&
+      (hostname === "localhost" ||
+        hostname === "[::1]" ||
+        /^127(\.\d+){3}$/.test(hostname)))
+  );
+}
+
 interface Pending {
   resolve: (match: Match | null) => void;
   reject: (error: Error) => void;
@@ -19,6 +30,8 @@ interface Pending {
 export class ArachnidShieldMatcher implements Matcher {
   name = "arachnid-shield";
   private url: string;
+  /** Why nothing is sent to that address, if so: every lookup fails with it. */
+  private refused?: string;
   private authorization: string;
   private timeoutMs: number;
   private batchWindowMs: number;
@@ -41,7 +54,10 @@ export class ArachnidShieldMatcher implements Matcher {
     batchWindowMs?: number;
     batchSize?: number;
   }) {
-    this.url = new URL("/v1/pdq", baseUrl).toString();
+    const url = new URL("/v1/pdq", baseUrl);
+    this.url = url.toString();
+    if (!isPrivate(url))
+      this.refused = `the address of Arachnid Shield (ARACHNID_SHIELD_URL) must be https, not ${url.protocol}//${url.host}`;
     this.authorization =
       "Basic " + Buffer.from(`${username}:${password}`).toString("base64");
     this.timeoutMs = timeoutMs;
@@ -50,6 +66,7 @@ export class ArachnidShieldMatcher implements Matcher {
   }
 
   lookup(hash: Buffer): Promise<Match | null> {
+    if (this.refused) return Promise.reject(new Error(this.refused));
     const key = hash.toString("base64");
     return new Promise((resolve, reject) => {
       const waiting = this.queue.get(key);
