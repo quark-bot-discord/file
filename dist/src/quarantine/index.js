@@ -1469,7 +1469,8 @@ export class Quarantine {
         if (report.reference === UNKNOWN_REFERENCE)
             throw new Error("The reference of its first report is not known here, and a supplementary report must name it. Record that reference first");
         await this.refuseUnknownResult(record, actor);
-        const others = this.relatedMatches(record, await this.allRecords());
+        const all = await this.allRecords();
+        const others = this.relatedMatches(record, all);
         const at = this.now().toISOString();
         const owed = !!(report.media_missing || report.file_not_sent);
         // The file is still owed and cannot be read: the rest goes without it.
@@ -1492,8 +1493,20 @@ export class Quarantine {
                     : chatOnly
                         ? `the chat record Quark holds for ${report.reference}, as a readable document, at the NCA's request`
                         : null;
-        if (!why)
+        if (!why) {
+            // What failed has nothing left to send, e.g. its further match was deleted.
+            if (record.nca?.error || record.nca?.sending_since) {
+                const sent = record.nca.sending_included ?? [];
+                if (all.some((o) => o.unreadable && sent.includes(o.id)))
+                    throw new Error("Nothing to supplement now: a match that was being sent cannot be opened. Settle that item first");
+                await this.editNca(id, (nca) => {
+                    this.refuseWhileSending(nca.sending_since);
+                    return { ...nca, ...NOTHING_OPEN };
+                });
+                await this.logDone({ actor, action: "clear_nca_failure", id, detail: "nothing is left to supplement" });
+            }
             throw new Error("Nothing to supplement: the report was sent with its file, the NCA has not said it is missing, and there are no further matches from the uploader");
+        }
         const earlier = [report.reference, ...(record.supplementary ?? []).map((s) => s.reference)];
         let result;
         let built;

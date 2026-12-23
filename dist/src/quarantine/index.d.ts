@@ -232,7 +232,7 @@ export interface AccessEntry {
     time: string;
     /** `admin:<discord id>`, or `system:<what>` for the apps themselves. */
     actor: string;
-    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "correct_reference" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
+    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "correct_reference" | "clear_nca_failure" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
     id?: string;
     detail?: string;
 }
