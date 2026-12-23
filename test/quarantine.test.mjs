@@ -918,6 +918,79 @@ test("the list does not read a file whose record is missing, and has a blank for
   });
 });
 
+test("a store that does not answer for one record stops the list, so that nothing is concluded from what is missing", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const put = () =>
+    quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
+  const [first, twin] = [await put(), await put()].sort();
+  const { send } = client;
+  let away = `items/${first}/record`;
+  client.send = async (command) => {
+    if (command.constructor.name === "GetObjectCommand" && command.input.Key === away)
+      throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+    return send(command);
+  };
+  await assert.rejects(quarantine.list("system:auto-report"), /socket hang up/);
+  // A report that fails there was not sent: it is tried again.
+  const fetchImpl = async () => assert.fail("nothing is sent");
+  await assert.rejects(quarantine.submitToNca(twin, "system:auto-report", { ...NCA, fetchImpl }), /hang up/);
+  away = "";
+  const items = await quarantine.list("system:auto-report");
+  const { error } = items.find((i) => i.id === twin).nca;
+  assert.deepEqual([error.permanent, error.uncertain], [false, undefined]);
+  assert.equal(quarantine.autoReportBlocker(items.find((i) => i.id === twin), items), `same file as ${first}`);
+});
+
+test("an item that becomes unreadable still covers the other item of the same file", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const put = (attachment_id) =>
+    quarantine.put({ detection: detection({ attachment_id }), content: Buffer.from("file"), subject: {} });
+  const [first, twin] = [await put("5"), await put("5")].sort();
+  const other = await put("6");
+  await quarantine.list("system:auto-report");
+  await quarantine.list("system:auto-report");
+  assert.equal(accessActions(client).filter((action) => action === "mark_covered").length, 1);
+  client.objects.set(`items/${first}/record`, Buffer.from("not sealed"));
+  let items;
+  await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
+  const blocker = (id) => quarantine.autoReportBlocker(items.find((i) => i.id === id), items);
+  assert.equal(blocker(twin), `same file as ${first}`);
+  assert.equal(blocker(other), null);
+  // Deleted without a report: it covers nothing any more.
+  for (const name of [...client.objects.keys()])
+    if (name.startsWith(`items/${first}/`)) client.objects.delete(name);
+  items = await quarantine.list("system:auto-report");
+  assert.equal(blocker(twin), null);
+});
+
+test("a cover that cannot be noted does not stop the list", async () => {
+  const { client, quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  for (let i = 0; i < 2; i++)
+    await quarantine.put({ detection: detection({ attachment_id: "5" }), content: Buffer.from("file"), subject: {} });
+  refusing(client).refused = (name) => name.endsWith("/record");
+  let items;
+  const errors = await errorsOf(async () => (items = await quarantine.list("system:auto-report")));
+  assert.equal(items.length, 2);
+  assert.match(errors[0], /could not note that .* covers/);
+});
+
+test("a file kept first in the other category is not a further match of its own report", () => {
+  const { quarantine } = storeAt({ t: Date.parse("2026-11-05T10:00:00Z") });
+  const item = (id, category, attachment_id) => ({
+    id,
+    detected_at: "2026-11-05T09:00:00.000Z",
+    subject: { user_id: "254307281023172608", attachment_id },
+    detection: detection({ category }),
+    content: { stored: true },
+  });
+  const csam = item("a", "csam", "5");
+  const itself = item("b", "harmful-abusive-material", "5");
+  const another = item("c", "harmful-abusive-material", "6");
+  const upload = item("d", "harmful-abusive-material");
+  const related = quarantine.relatedMatches(csam, [csam, itself, another, upload]);
+  assert.deepEqual(related.map((i) => i.id), ["c", "d"]);
+});
+
 test("a hold set between two tries of a write does not lose who, where and the hashes", async () => {
   const clock = { t: Date.parse("2026-11-05T10:00:00Z") };
   const { client, quarantine } = storeAt(clock);

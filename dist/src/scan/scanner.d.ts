@@ -172,6 +172,8 @@ export declare class Scanner {
     private turn;
     /** The last alert: they are posted one after the other. */
     private posting;
+    /** What the alerts that are not delivered yet are about. */
+    private unsent;
     private complaints;
     constructor({ matcher, hasher, frameHasher, maxFrames, quarantine, maxBytes, concurrency, maxWaiting, maxWaitMs, readTimeoutMs, failClosed, onDetection, onQuarantined, alertWebhook, }: {
         matcher: Matcher;
@@ -267,7 +269,7 @@ export declare class Scanner {
      * dealt with (the alert, the quarantine, the stored copy), or after
      * `waitMs`. The files that wait for another try are tried now, one after
      * the other. Resolves with the number of matches whose file is not in
-     * quarantine, each logged.
+     * quarantine. Each is logged, and each alert that is not delivered.
      */
     settled(waitMs?: number): Promise<number>;
     /**
@@ -287,6 +289,11 @@ export declare class Scanner {
     private finish;
     /** One try to put a matched file in quarantine; plans the next if it fails. */
     private keep;
+    /**
+     * No other copy of the file is needed, unless a match of it in the other
+     * category is still on its way to the quarantine: that one does it then.
+     */
+    private freeCopies;
     private afterKept;
     /** The read under way or done; a new one if there is none, or it failed. */
     private readRelevant;

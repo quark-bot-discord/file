@@ -689,7 +689,65 @@ it("an asset stored under the other plan's name goes too", async () => {
   assert.equal(objects.size, 0);
 });
 
+it("a first write whose answer is lost: the item gets the relevant data all the same", async () => {
+  const bucket = quarantineBucket();
+  const put = bucket.quarantine.put;
+  let puts = 0;
+  bucket.quarantine.put = async function (input) {
+    const id = await put.call(this, input);
+    if (++puts === 1) throw new Error("socket hang up");
+    return id;
+  };
+  const scanner = scannerWith({ quarantine: bucket.quarantine });
+  let come;
+  const data = new Promise((resolve) => (come = resolve));
+  await scanner.report(detectionOf("1"), {
+    content: PICTURE,
+    relevantData: () => data,
+  });
+  come({ posted_as: "by a bot account" });
+  assert.equal(await scanner.settled(), 0);
+  assert.equal(puts, 2);
+  const [id] = bucket.items();
+  const { at_match, at_match_error } = (
+    await bucket.quarantine.reportFields(id, "admin:1")
+  )["7_relevant_data_two_weeks"];
+  assert.deepEqual(at_match, { posted_as: "by a bot account" });
+  assert.equal(at_match_error, null);
+});
+
 // ------------------------------------------------- two categories
+
+it("the stored copy stays while the file waits in the other category too", async () => {
+  await copy(process_());
+  learn();
+  const bucket = quarantineBucket();
+  bucket.refuse = () => true;
+  let category = "harmful-abusive-material";
+  const files = process_({
+    quarantine: bucket.quarantine,
+    matcher: {
+      name: "test-matcher",
+      lookup: async () => ({ category, matchType: "near" }),
+    },
+  });
+  await assert.rejects(read(files), withheld(category));
+  category = "csam";
+  files.scanner["cache"].clear();
+  await assert.rejects(read(files), withheld(category));
+  assert.equal(await files.settled(), 2);
+  const whole = () =>
+    [...objects.values()].filter(({ body }) => body.length > 0).length;
+  // The first one is kept, the second not yet.
+  let contents = 0;
+  bucket.refuse = (name) => name.endsWith("/content") && ++contents > 1;
+  assert.equal(await files.settled(), 1);
+  assert.equal(whole(), 1);
+  bucket.refuse = () => false;
+  assert.equal(await files.settled(), 0);
+  assert.equal(whole(), 0);
+  assert.equal(bucket.items().length, 2);
+});
 
 it("csam names the file whatever the order of its pictures, and every match is in the record", async () => {
   const [harmful, csam] = [Buffer.alloc(32, 1), Buffer.alloc(32, 2)];
@@ -842,6 +900,20 @@ it("the alerts wait as long as the webhook asks, all of them, and none is lost",
     ["1", "2", "3"],
   );
   assert.equal(seen("alerts", { result: "delivered" }), 3);
+});
+
+it("an alert that still waits when the shutdown gives up is named in the log", async () => {
+  const bucket = quarantineBucket();
+  const scanner = scannerWith({ quarantine: bucket.quarantine });
+  scanner["postNow"] = () => new Promise(() => {});
+  void scanner.report(detectionOf("1"), { content: PICTURE });
+  assert.equal(await scanner.settled(100), 0);
+  const [id] = bucket.items();
+  assert.ok(
+    lines.some(
+      (l) => l.includes("ALERT NOT DELIVERED so far") && l.includes(id),
+    ),
+  );
 });
 
 // ------------------------------------------------- nothing silent (5, 6)

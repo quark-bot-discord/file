@@ -130,7 +130,7 @@ export interface QuarantineRecord {
      */
     incomplete?: string;
     /**
-     * Only in a list: the item has a record, but it could not be read (the
+     * Only in a list: the item has a record, but it cannot be opened (the
      * reason). Everything else here but the id, its time and `content.bytes` is
      * a blank. The item may be reported or on hold: nothing may be concluded, or
      * written elsewhere, from what is missing.
@@ -206,7 +206,7 @@ export interface AccessEntry {
     time: string;
     /** `admin:<discord id>`, or `system:<what>` for the apps themselves. */
     actor: string;
-    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "write_register" | "expire_register";
+    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
     id?: string;
     detail?: string;
 }
@@ -294,6 +294,9 @@ export interface ObjectClient {
 }
 export declare class QuarantineNotFound extends Error {
 }
+/** The object is there and was read, but it cannot be opened or parsed. */
+export declare class QuarantineUnreadable extends Error {
+}
 /** Seal bytes under the key, bound to the object name. */
 export declare function seal(key: Buffer, name: string, plain: Buffer): Buffer;
 /** Open what `seal` made. Throws if the key, the name or a byte is wrong. */
@@ -314,6 +317,7 @@ export declare class Quarantine {
     });
     private putSealed;
     private getSealed;
+    private getJson;
     private remove;
     private listNames;
     private listObjects;
@@ -352,14 +356,16 @@ export declare class Quarantine {
     private items;
     /**
      * Every record, newest first. In place of one that was never written (after
-     * a day: it may still come) or cannot be read there is a blank that says so,
-     * without reading the file.
+     * a day: it may still come) or cannot be opened there is a blank that says
+     * so, without reading the file. A store that does not answer is an error: an
+     * item that is only missing from this list must not change what is done
+     * with the others.
      */
     private allRecords;
     /**
      * Every item, newest first, without the relevant data or the file. One whose
      * record was never written is there with `incomplete` set, one whose record
-     * cannot be read with `unreadable` set.
+     * cannot be opened with `unreadable` set.
      */
     list(actor: string): Promise<QuarantineSummary[]>;
     /** One item's record, with its relevant data and the report as submitted. Not the file. */
@@ -526,6 +532,14 @@ export declare class Quarantine {
      */
     autoReportBlocker(record: QuarantineSummary, others?: QuarantineSummary[]): string | null;
     /**
+     * The item whose report covers this one: the earliest of the same
+     * attachment. One that is itself not reported covers nothing. One whose
+     * record cannot be opened any more covers what it was seen to cover before.
+     */
+    private coveredBy;
+    /** Writes on each item which other one covers it, when that is first seen. */
+    private noteCovered;
+    /**
      * Report one item to the NCA through the API: the fields, a JSON document
      * with everything else held, and the file itself, sent from here. The
      * reference is then recorded as for any report. Throws; the failure is kept
@@ -543,7 +557,8 @@ export declare class Quarantine {
      * The same uploader's other matches to attach to a `csam` report as other
      * relevant information (reg. 6(4)(d)): unreported `harmful-abusive-material`
      * matches with a stored file, not already sent with a report. Only for a
-     * match found by the image check (not a report recorded by hand).
+     * match found by the image check (not a report recorded by hand), and not
+     * the reported file itself, kept earlier in the other category.
      */
     relatedMatches(record: QuarantineSummary, all: QuarantineSummary[]): QuarantineSummary[];
     /** The files for one report, the payload adjusted to list them, and lines to add. */

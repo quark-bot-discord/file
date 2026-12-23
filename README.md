@@ -139,8 +139,9 @@ A file whose record was never written (the process ended between the two) is
 listed after a day with `incomplete` set, and deleted after a year like the
 others. The alert that names its id says where it was found.
 
-An item whose record cannot be read is in `list()` too, as a blank with
-`unreadable` set to the reason. It may have been reported, or be on hold.
+An item whose record cannot be opened is in `list()` too, as a blank with
+`unreadable` set to the reason (a store that does not answer is an error, as
+before). It may have been reported, or be on hold.
 Whoever keeps something elsewhere for each item (the website's register) must
 leave what it has for that id as it is: neither overwrite it with the blank nor
 take the item for deleted.

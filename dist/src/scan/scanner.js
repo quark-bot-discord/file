@@ -176,6 +176,8 @@ export class Scanner {
         this.turn = Promise.resolve();
         /** The last alert: they are posted one after the other. */
         this.posting = Promise.resolve();
+        /** What the alerts that are not delivered yet are about. */
+        this.unsent = new Set();
         this.complaints = new Map();
         this.matcher = matcher;
         this.frameHasher =
@@ -447,7 +449,7 @@ export class Scanner {
      * dealt with (the alert, the quarantine, the stored copy), or after
      * `waitMs`. The files that wait for another try are tried now, one after
      * the other. Resolves with the number of matches whose file is not in
-     * quarantine, each logged.
+     * quarantine. Each is logged, and each alert that is not delivered.
      */
     async settled(waitMs) {
         for (const now of [...this.planned])
@@ -465,6 +467,8 @@ export class Scanner {
         clearTimeout(deadline);
         for (const { id, detection } of this.open.values())
             console.error(`[FILE SCAN] NOT QUARANTINED so far ${placeOf(id, detection)}`);
+        for (const { place } of this.unsent)
+            console.error(`[FILE SCAN] ALERT NOT DELIVERED so far ${place}`);
         return this.open.size;
     }
     /**
@@ -516,8 +520,8 @@ export class Scanner {
             category: categoryLabel(detection.category),
             repeat: String(repeat),
         });
-        if (before?.id && evidence.onKept)
-            void this.track(this.afterKept(evidence.onKept, before.id));
+        if (before?.id)
+            this.freeCopies(file, evidence.onKept, before.id);
         if (repeat)
             return undefined;
         this.reporting.add(key);
@@ -548,6 +552,7 @@ export class Scanner {
             }
             const match = {
                 key,
+                file,
                 id,
                 detection,
                 evidence,
@@ -615,7 +620,11 @@ export class Scanner {
         this.finish(key, { id });
         this.open.delete(key);
         count("evidence", { result: "kept" });
-        if (!relevant || relevant.error)
+        // After a first try whose answer was lost the record is that try's, which
+        // may not have the data.
+        if (!relevant ||
+            relevant.error ||
+            (match.tries > 1 && evidence.relevantData))
             void this.track(this.addLate(match, id));
         try {
             this.onQuarantined?.(id, detection);
@@ -623,13 +632,21 @@ export class Scanner {
         catch (error) {
             console.error("[FILE SCAN] onQuarantined failed", error);
         }
-        if (evidence.onKept)
-            void this.track(this.afterKept(evidence.onKept, id));
+        this.freeCopies(match.file, evidence.onKept, id);
         if (match.tries > 1) {
             console.warn(`[FILE SCAN] QUARANTINED after ${match.tries} tries ${placeOf(id, detection)}`);
             void this.track(this.say(`Quarantined after ${match.tries} tries as \`${id}\`: prepare the NCA report from /admin/safety.`, placeOf(id, detection)));
         }
         return id;
+    }
+    /**
+     * No other copy of the file is needed, unless a match of it in the other
+     * category is still on its way to the quarantine: that one does it then.
+     */
+    freeCopies(file, onKept, id) {
+        if (!onKept || [...this.open.values()].some((m) => m.file === file))
+            return;
+        void this.track(this.afterKept(onKept, id));
     }
     async afterKept(onKept, id) {
         try {
@@ -768,6 +785,8 @@ export class Scanner {
     async say(content, place = "") {
         if (!this.alertWebhook)
             return false;
+        const alert = { place };
+        this.unsent.add(alert);
         try {
             await this.post(this.alertWebhook, content);
             count("alerts", { result: "delivered" });
@@ -777,6 +796,9 @@ export class Scanner {
             count("alerts", { result: "failed" });
             console.error(`[FILE SCAN] ALERT NOT DELIVERED ${error.message} ${place}`);
             return false;
+        }
+        finally {
+            this.unsent.delete(alert);
         }
     }
     /** One after the other, so that a pause the webhook asks for holds for all. */
