@@ -1486,6 +1486,52 @@ test("NCA: a failed supplementary report is closed once nothing is left to send"
   assert.ok(accessActions(r.client).includes("clear_nca_failure"));
 });
 
+test("NCA: an unknown end stays open while a match that was being sent cannot be opened", async () => {
+  const r = await reportedOnce();
+  await r.quarantine.submitSupplementary(r.id, "admin:1", r.config);
+  const other = await r.quarantine.put({
+    detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }),
+    content: Buffer.from("another"),
+    subject: {},
+  });
+  r.during(lostAnswer);
+  await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", r.config), /hang up/));
+  const name = `items/${other}/record`;
+  const readable = r.client.objects.get(name);
+  r.client.objects.set(name, seal(Buffer.alloc(32, 9), name, unseal(KEY, name, readable)));
+
+  await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", r.config), /^Error: Nothing to supplement now.*cannot be opened/));
+  r.client.objects.set(name, readable);
+  const { error, sending_included } = (await r.item()).nca;
+  assert.deepEqual([error.uncertain, sending_included], [true, [other]]);
+});
+
+test("NCA: a failure is not cleared over the mark of a process that began to send meanwhile", async () => {
+  const r = await reportedOnce();
+  await r.quarantine.submitSupplementary(r.id, "admin:1", r.config);
+  const other = await r.quarantine.put({
+    detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }),
+    content: Buffer.from("another"),
+    subject: {},
+  });
+  const refused = { ...r.config, fetchImpl: async () => new Response("bad", { status: 400 }) };
+  await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", refused), /400/));
+  await r.quarantine.deleteUnreported(other, "not to be reported", "admin:1");
+  const name = `items/${r.id}/record`;
+  const since = new Date(r.clock.t).toISOString();
+  const allRecords = r.quarantine.allRecords.bind(r.quarantine);
+  r.quarantine.allRecords = async () => {
+    const records = await allRecords();
+    const record = r.stored(name);
+    record.nca.sending_since = since;
+    r.client.objects.set(name, seal(KEY, name, Buffer.from(JSON.stringify(record))));
+    return records;
+  };
+
+  await assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", r.config), /is being sent since/);
+  assert.equal(r.stored(name).nca.sending_since, since);
+});
+
 test("NCA: a further report made on the portal is recorded beside the first, with whether the file went with it", async () => {
   for (const isFileSent of [undefined, true]) {
     const r = await reportedOnce();
