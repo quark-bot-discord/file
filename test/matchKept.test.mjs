@@ -215,6 +215,30 @@ const scannerWith = (options) =>
     ...options,
   });
 
+const CREDENTIALS = [
+  "ARACHNID_SHIELD_USERNAME",
+  "ARACHNID_SHIELD_PASSWORD",
+  "FILE_SCAN_FAIL_MODE",
+];
+
+/** Runs `work` with only these settings of the image check. */
+async function withSettings(env, work) {
+  const was = CREDENTIALS.map((name) => [name, process.env[name]]);
+  for (const name of CREDENTIALS) delete process.env[name];
+  Object.assign(process.env, env);
+  try {
+    return await work();
+  } finally {
+    for (const [name, value] of was)
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+  }
+}
+
+/** A bot process that nobody gave the credentials of the image check. */
+const withoutCredentials = (env = {}) =>
+  withSettings(env, () => process_({ scanner: undefined }));
+
 /** A bot process: its own storage and scanner over the same store. */
 function process_(options) {
   const files = new FileStorage({
@@ -224,7 +248,12 @@ function process_(options) {
     s3SecretAccessKey: "s",
     s3Region: "us-east-1",
     encryptionSecret: "secret",
-    scanner: options === null ? null : scannerWith(options),
+    scanner:
+      options === null
+        ? null
+        : options && "scanner" in options
+          ? options.scanner
+          : scannerWith(options),
   });
   files.wait = async () => {};
   return files;
@@ -1024,30 +1053,75 @@ it("an open fail mode and a missing alert webhook are errors at the start", asyn
   assert.match(lines[1], /FAIL MODE OPEN/);
 });
 
-it("without credentials the start is an error, and each file that goes by is counted", async () => {
-  assert.equal((await startWith({})).scanner, undefined);
-  assert.match(lines[0], /NOT WORKING: no credentials/);
+it("without credentials no image is handed out, and the start says so", async () => {
+  const started = await startWith({});
+  assert.equal(started.scanner, undefined);
+  assert.match(
+    lines[0],
+    /NOT WORKING: no credentials .*All images are withheld/,
+  );
   assert.equal(seen("off", { reason: "no_credentials" }), 1);
-  const files = process_(null);
+  await copy(process_());
+  const checked = [...objects.values()][0];
+  assert.equal(checked.metadata["x-amz-meta-scan"], "clear");
+
+  const files = await withoutCredentials();
+  await assert.rejects(read(files), withheld("unchecked"));
   await copy(files);
-  assert.equal(seen("unchecked"), 0, "switched off on purpose");
-  files["noCredentials"] = true;
+  assert.equal([...objects.values()][0].metadata["x-amz-meta-scan"], undefined);
+  await assert.rejects(read(files), withheld("unchecked"));
+  assert.deepEqual(await files.scanner.check(PICTURE), {
+    status: "error",
+    reason: "no_credentials",
+  });
+  const unchecked = { reason: "no_credentials" };
+  assert.equal(seen("unchecked", { ...unchecked, outcome: "stored" }), 1);
+  assert.equal(seen("unchecked", { ...unchecked, outcome: "withheld" }), 2);
+
+  served = randomBytes(5000);
   await copy(files);
-  assert.deepEqual(await read(files), PICTURE);
+  assert.deepEqual(await read(files), served);
+});
+
+it("without credentials an image of an asset is not stored at all, because it is read without a check", async () => {
+  const asset = { key: "mavatar" };
+  const files = await withoutCredentials();
+  await assert.rejects(copy(files, asset), (error) => {
+    assert.deepEqual([error.reason, error.stage], ["unchecked", "store"]);
+    return withheld("unchecked")(error);
+  });
+  assert.equal(objects.size, 0);
   assert.equal(
     seen("unchecked", {
       stage: "store",
-      outcome: "stored",
+      outcome: "withheld",
       reason: "no_credentials",
     }),
     1,
   );
+
+  await copy(await withoutCredentials({ FILE_SCAN_FAIL_MODE: "open" }), asset);
+  assert.equal(objects.size, 1);
+  served = randomBytes(5000);
+  objects.clear();
+  await copy(files, asset);
+  assert.equal(objects.size, 1, "other files are as before");
+});
+
+it("without credentials only an explicit open fail mode hands images out", async () => {
+  for (const [mode, open] of [
+    ["closed", false],
+    ["yes", false],
+    ["open", true],
+  ]) {
+    objects.clear();
+    const files = await withoutCredentials({ FILE_SCAN_FAIL_MODE: mode });
+    await copy(files);
+    if (!open) await assert.rejects(read(files), withheld("unchecked"), mode);
+    else assert.deepEqual(await read(files), PICTURE);
+  }
   assert.equal(
-    seen("unchecked", {
-      stage: "reupload",
-      outcome: "returned",
-      reason: "no_credentials",
-    }),
+    seen("unchecked", { outcome: "returned", reason: "no_credentials" }),
     1,
   );
 });

@@ -26,8 +26,6 @@ export default class FileStorage {
     wait: (ms: number) => Promise<void>;
     /** Longest wait for one answer of the store about a file that matched. */
     storeTimeoutMs: number;
-    /** Nothing is checked for want of credentials: said in the counts. */
-    private noCredentials;
     /** Object names of matched files, and their category. */
     private withheldNames;
     constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
@@ -49,9 +47,9 @@ export default class FileStorage {
         /**
          * Checks images against a database of known illegal material before they
          * are stored and again before they are handed back. Falls back to one
-         * built from the environment (see scannerFromEnv). Neither: nothing is
-         * checked and behaviour is unchanged. Pass `null` to switch it off
-         * whatever the environment says.
+         * built from the environment (see scannerFromEnv). Neither: no image is
+         * handed out, unless FILE_SCAN_FAIL_MODE is `open`. Pass `null` to switch
+         * it off whatever the environment says.
          */
         scanner?: Scanner | null;
     });
@@ -110,7 +108,6 @@ export default class FileStorage {
      * had when the file was saved; the plan it has now comes first.
      */
     private planNames;
-    private noteNoCredentials;
     /**
      * A file matched: report it, and see to it that no stored copy of it is
      * handed out again. The order matters. The report comes first: it makes the

@@ -35,9 +35,9 @@ export function scanCredentialsSet(env: NodeJS.ProcessEnv = process.env) {
 
 /**
  * A scanner built from the environment, or undefined when no matcher is
- * configured, in which case nothing is checked and behaviour is unchanged.
+ * configured (see below).
  *
- *   ARACHNID_SHIELD_USERNAME, ARACHNID_SHIELD_PASSWORD   turn checking on
+ *   ARACHNID_SHIELD_USERNAME, ARACHNID_SHIELD_PASSWORD   of the service
  *   ARACHNID_SHIELD_URL          other address for the service, https (plain
  *                                http only for this machine)
  *   FILE_SCAN_ALERT_WEBHOOK      Discord webhook that receives each detection
@@ -48,8 +48,10 @@ export function scanCredentialsSet(env: NodeJS.ProcessEnv = process.env) {
  *   QUARANTINE_*                 where matches are kept, see quarantineFromEnv
  *
  * With no credentials it logs `[FILE SCAN] NOT WORKING: no credentials` once
- * (when reading process.env), counts it (`off`) and returns undefined. It also
- * logs an error when there is no alert webhook, or when the fail mode is open.
+ * (when reading process.env), counts it (`off`) and returns undefined: a
+ * caller that has no scanner must refuse images (FileStorage does, see
+ * `scannerWithoutCredentials`). It also logs an error when there is no alert
+ * webhook, or when the fail mode is open.
  */
 export function scannerFromEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -68,7 +70,13 @@ export function scannerFromEnv(
     if (env === process.env && !warnedNoCredentials) {
       warnedNoCredentials = true;
       count("off", { reason: "no_credentials" });
-      console.error(`[FILE SCAN] NOT WORKING: no credentials (${app})`);
+      console.error(
+        `[FILE SCAN] NOT WORKING: no credentials (${app}). ${
+          failsOpen(env)
+            ? "FAIL MODE OPEN (FILE_SCAN_FAIL_MODE): images are handed out unchecked"
+            : "All images are withheld"
+        }`,
+      );
     }
     return undefined;
   }
@@ -90,7 +98,7 @@ export function scannerFromEnv(
       baseUrl: env.ARACHNID_SHIELD_URL || undefined,
     }),
     alertWebhook: env.FILE_SCAN_ALERT_WEBHOOK || undefined,
-    failClosed: env.FILE_SCAN_FAIL_MODE !== "open",
+    failClosed: !failsOpen(env),
     maxBytes: positive("FILE_SCAN_MAX_BYTES"),
     concurrency: positive("FILE_SCAN_CONCURRENCY"),
     maxFrames: positive("FILE_SCAN_MAX_FRAMES"),
@@ -111,3 +119,24 @@ export function scannerFromEnv(
 }
 
 let warnedNoCredentials = false;
+
+const failsOpen = (env: NodeJS.ProcessEnv) =>
+  env.FILE_SCAN_FAIL_MODE === "open";
+
+/**
+ * What FileStorage uses when there are no credentials: no image is marked as
+ * clear and none is handed out. Only `FILE_SCAN_FAIL_MODE=open`, said out
+ * loud, hands them out unchecked (local development, tests).
+ */
+export function scannerWithoutCredentials(
+  env: NodeJS.ProcessEnv = process.env,
+): Scanner {
+  return new Scanner({
+    matcher: {
+      name: "none",
+      lookup: () => Promise.reject(new Error("no credentials")),
+    },
+    failClosed: !failsOpen(env),
+    unavailable: "no_credentials",
+  });
+}

@@ -13,9 +13,9 @@ export type { PdqFrames, PdqResult } from "./pdq.js";
 export declare function scanCredentialsSet(env?: NodeJS.ProcessEnv): boolean;
 /**
  * A scanner built from the environment, or undefined when no matcher is
- * configured, in which case nothing is checked and behaviour is unchanged.
+ * configured (see below).
  *
- *   ARACHNID_SHIELD_USERNAME, ARACHNID_SHIELD_PASSWORD   turn checking on
+ *   ARACHNID_SHIELD_USERNAME, ARACHNID_SHIELD_PASSWORD   of the service
  *   ARACHNID_SHIELD_URL          other address for the service, https (plain
  *                                http only for this machine)
  *   FILE_SCAN_ALERT_WEBHOOK      Discord webhook that receives each detection
@@ -26,11 +26,19 @@ export declare function scanCredentialsSet(env?: NodeJS.ProcessEnv): boolean;
  *   QUARANTINE_*                 where matches are kept, see quarantineFromEnv
  *
  * With no credentials it logs `[FILE SCAN] NOT WORKING: no credentials` once
- * (when reading process.env), counts it (`off`) and returns undefined. It also
- * logs an error when there is no alert webhook, or when the fail mode is open.
+ * (when reading process.env), counts it (`off`) and returns undefined: a
+ * caller that has no scanner must refuse images (FileStorage does, see
+ * `scannerWithoutCredentials`). It also logs an error when there is no alert
+ * webhook, or when the fail mode is open.
  */
 export declare function scannerFromEnv(env?: NodeJS.ProcessEnv, { quarantine, app, }?: {
     quarantine?: Quarantine;
     /** Named in the start-up line, e.g. "serverlog" or "website". */
     app?: string;
 }): Scanner | undefined;
+/**
+ * What FileStorage uses when there are no credentials: no image is marked as
+ * clear and none is handed out. Only `FILE_SCAN_FAIL_MODE=open`, said out
+ * loud, hands them out unchecked (local development, tests).
+ */
+export declare function scannerWithoutCredentials(env?: NodeJS.ProcessEnv): Scanner;
