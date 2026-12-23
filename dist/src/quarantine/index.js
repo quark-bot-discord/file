@@ -1674,11 +1674,8 @@ export class Quarantine {
         if (all.some((r) => r.reference === reference))
             throw new Error(`The reference ${reference} is recorded for it already`);
         await this.logAccess({ actor, action: "correct_reference", id, detail: `${from} -> ${reference}` });
-        wrong.reference = reference;
-        if (record.unreadable)
-            await this.putSealed(`items/${id}/by-hand`, Buffer.from(JSON.stringify({ report: wrong })));
-        else
-            await this.writeRecord(record);
+        // The record is last: while it has the old one, the same correction can be
+        // made again after a write that failed.
         const corrected = (value) => (value === from ? reference : value);
         const kept = await this.keptReference(id);
         if (kept) {
@@ -1696,12 +1693,21 @@ export class Quarantine {
             await this.putSealed(name, Buffer.from(JSON.stringify(now)));
         }
         for (const other of wrong.included ?? []) {
-            const sent = await this.readRecord(other).catch(() => undefined);
+            const sent = await this.readRecord(other).catch((error) => {
+                if (error instanceof QuarantineUnreadable || error instanceof QuarantineNotFound)
+                    return undefined;
+                throw error;
+            });
             if (sent?.included_in?.item !== id || sent.included_in.reference !== from)
                 continue;
             sent.included_in.reference = reference;
             await this.writeRecord(sent);
         }
+        wrong.reference = reference;
+        if (record.unreadable)
+            await this.putSealed(`items/${id}/by-hand`, Buffer.from(JSON.stringify({ report: wrong })));
+        else
+            await this.writeRecord(record);
         return record;
     }
     /**

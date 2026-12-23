@@ -202,12 +202,23 @@ const EVIDENCE_TRIED_MS = 12 * 60 * 60 * 1000;
 const isPassed = (note: string | undefined) =>
   note === "clear" || note === "featureless" || note === "not_image";
 
-/** The category and the time in a note that a file matched. */
-const withheldBy = (note: string | undefined) => {
-  const [kind, category, at] = note?.split(":") ?? [];
-  return kind === "withheld"
-    ? { category: category || "withheld", at: Number(at) || 0 }
-    : undefined;
+/** What is noted of an asset that matched. */
+interface Withheld {
+  category: string;
+  /** When it was found. */
+  at: number;
+  /** The quarantine has the file: its stored copy only has to go. */
+  isKept: boolean;
+}
+
+const withheldBy = (note: string | undefined): Withheld | undefined => {
+  const [kind, category, at, kept] = note?.split(":") ?? [];
+  if (kind !== "withheld") return undefined;
+  return {
+    category: category || "withheld",
+    at: Number(at) || 0,
+    isKept: kept === "kept",
+  };
 };
 
 /** A member's avatar (key `mavatar`) is stored under the member's own id. */
@@ -237,7 +248,7 @@ export default class FileStorage {
   /** Assets that are being checked before they are handed out, by name. */
   private assetChecks = new Map<string, Promise<boolean>>();
   /** Names of assets that this process found to match, and since when. */
-  private withheldAssets = new Map<string, { category: string; at: number }>();
+  private withheldAssets = new Map<string, Withheld>();
   private noteFailedAt = -Infinity;
 
   constructor({
@@ -925,8 +936,24 @@ export default class FileStorage {
       isUnsure = true;
       this.noteFailed(error as Error);
     }
-    const withheld = this.withheldAssets.get(name) ?? withheldBy(note);
-    if (withheld && Date.now() - withheld.at < EVIDENCE_TRIED_MS)
+    const noted = withheldBy(note);
+    const withheld = noted?.isKept
+      ? noted
+      : (this.withheldAssets.get(name) ?? noted);
+    if (withheld?.isKept) {
+      // Its copy could not be deleted then. Nothing is reported again.
+      const gone = this.emptyStored([name], withheld.category, true).catch(
+        (error: Error) =>
+          console.error(
+            `[FILE SCAN] ${name} is in quarantine, and its stored copy could not be deleted: ${error.message}`,
+          ),
+      );
+      void scanner?.track(gone);
+    }
+    if (
+      withheld &&
+      (withheld.isKept || Date.now() - withheld.at < EVIDENCE_TRIED_MS)
+    )
       throw new FileWithheld(withheld.category, "reupload");
     if (!scanner) {
       if (withheld) throw new FileWithheld(withheld.category, "reupload");
@@ -1001,20 +1028,26 @@ export default class FileStorage {
   /**
    * An asset matched: from now on this process hands out none of its stored
    * copies, and no other process that has the same `checkNotes` does. Resolves
-   * with whether that is noted for all of them.
+   * with whether that is noted for all of them. `isKept`: the quarantine has
+   * the file, which stays noted.
    */
-  async noteWithheld(names: string[], category: string): Promise<boolean> {
+  async noteWithheld(
+    names: string[],
+    category: string,
+    isKept = names.some((name) => this.withheldAssets.get(name)?.isKept),
+  ): Promise<boolean> {
     const at = Date.now();
+    const note = `withheld:${category}:${at}${isKept ? ":kept" : ""}`;
     if (this.withheldAssets.size >= MAX_WITHHELD_NAMES)
       this.withheldAssets.clear();
-    for (const name of names) this.withheldAssets.set(name, { category, at });
+    for (const name of names)
+      this.withheldAssets.set(name, { category, at, isKept });
     if (!this.checkNotes) return false;
     try {
       for (const name of names)
         await this.withRetries(async () => {
           const etag = (await this.stored(name))?.etag;
-          if (etag)
-            await this.writeNote(name, etag, `withheld:${category}:${at}`);
+          if (etag) await this.writeNote(name, etag, note);
         });
       return true;
     } catch (error) {
@@ -1153,8 +1186,11 @@ export default class FileStorage {
         declaredBytes: declaredBytes(key, ids.file_size),
         reload:
           stage === "reupload" ? () => this.readAgain(object, ids) : undefined,
-        onKept: () =>
-          marked.then(() => this.emptyStored(whole, category, key != null)),
+        onKept: async () => {
+          if (key != null) await this.noteWithheld(names, category, true);
+          await marked;
+          await this.emptyStored(whole, category, key != null);
+        },
       });
     if (key != null) {
       // Its readers do not come here. So first of all every process learns

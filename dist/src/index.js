@@ -116,12 +116,15 @@ const NOTE_MS = 2000;
 /** How long the process that found a match goes on to put it in quarantine. */
 const EVIDENCE_TRIED_MS = 12 * 60 * 60 * 1000;
 const isPassed = (note) => note === "clear" || note === "featureless" || note === "not_image";
-/** The category and the time in a note that a file matched. */
 const withheldBy = (note) => {
-    const [kind, category, at] = note?.split(":") ?? [];
-    return kind === "withheld"
-        ? { category: category || "withheld", at: Number(at) || 0 }
-        : undefined;
+    const [kind, category, at, kept] = note?.split(":") ?? [];
+    if (kind !== "withheld")
+        return undefined;
+    return {
+        category: category || "withheld",
+        at: Number(at) || 0,
+        isKept: kept === "kept",
+    };
 };
 /** A member's avatar (key `mavatar`) is stored under the member's own id. */
 const assetUser = (key, ownerId) => key === "mavatar" ? String(ownerId) : undefined;
@@ -579,8 +582,17 @@ export default class FileStorage {
             isUnsure = true;
             this.noteFailed(error);
         }
-        const withheld = this.withheldAssets.get(name) ?? withheldBy(note);
-        if (withheld && Date.now() - withheld.at < EVIDENCE_TRIED_MS)
+        const noted = withheldBy(note);
+        const withheld = noted?.isKept
+            ? noted
+            : (this.withheldAssets.get(name) ?? noted);
+        if (withheld?.isKept) {
+            // Its copy could not be deleted then. Nothing is reported again.
+            const gone = this.emptyStored([name], withheld.category, true).catch((error) => console.error(`[FILE SCAN] ${name} is in quarantine, and its stored copy could not be deleted: ${error.message}`));
+            void scanner?.track(gone);
+        }
+        if (withheld &&
+            (withheld.isKept || Date.now() - withheld.at < EVIDENCE_TRIED_MS))
             throw new FileWithheld(withheld.category, "reupload");
         if (!scanner) {
             if (withheld)
@@ -639,14 +651,16 @@ export default class FileStorage {
     /**
      * An asset matched: from now on this process hands out none of its stored
      * copies, and no other process that has the same `checkNotes` does. Resolves
-     * with whether that is noted for all of them.
+     * with whether that is noted for all of them. `isKept`: the quarantine has
+     * the file, which stays noted.
      */
-    async noteWithheld(names, category) {
+    async noteWithheld(names, category, isKept = names.some((name) => this.withheldAssets.get(name)?.isKept)) {
         const at = Date.now();
+        const note = `withheld:${category}:${at}${isKept ? ":kept" : ""}`;
         if (this.withheldAssets.size >= MAX_WITHHELD_NAMES)
             this.withheldAssets.clear();
         for (const name of names)
-            this.withheldAssets.set(name, { category, at });
+            this.withheldAssets.set(name, { category, at, isKept });
         if (!this.checkNotes)
             return false;
         try {
@@ -654,7 +668,7 @@ export default class FileStorage {
                 await this.withRetries(async () => {
                     const etag = (await this.stored(name))?.etag;
                     if (etag)
-                        await this.writeNote(name, etag, `withheld:${category}:${at}`);
+                        await this.writeNote(name, etag, note);
                 });
             return true;
         }
@@ -751,7 +765,12 @@ export default class FileStorage {
             content,
             declaredBytes: declaredBytes(key, ids.file_size),
             reload: stage === "reupload" ? () => this.readAgain(object, ids) : undefined,
-            onKept: () => marked.then(() => this.emptyStored(whole, category, key != null)),
+            onKept: async () => {
+                if (key != null)
+                    await this.noteWithheld(names, category, true);
+                await marked;
+                await this.emptyStored(whole, category, key != null);
+            },
         });
         if (key != null) {
             // Its readers do not come here. So first of all every process learns

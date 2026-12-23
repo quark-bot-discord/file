@@ -49,12 +49,14 @@ share) the result is kept for the next use, under the object's name and ETag, so
 for these bytes only. The stored object is never written for it. The verdict
 decides, and a note only saves the next check: when the notes cannot be read or
 written, that is logged and counted, and the asset is checked at each use. The
-host lets a note expire after the time that the store keeps a file.
+host lets a note expire after the time that the store keeps a file, and one that
+begins with `withheld` much later.
 
 That an asset matched is noted first, before it is reported, and wins over the
 mark of its upload: no process hands it out, however long the quarantine takes.
 One that is still there after 12 hours is looked at and reported once more, as
-the process that found it may have ended. Whoever checks a stored asset in
+the process that found it may have ended. Of one that the quarantine has, only
+the delete is repeated. Whoever checks a stored asset in
 another way writes the same notes (`noteChecked`, `noteWithheld`).
 
 An image of an asset that could not be checked is not stored, so the next

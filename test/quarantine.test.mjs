@@ -1618,6 +1618,24 @@ test("a reference is not corrected by the service itself, to one that is there, 
   assert.equal(r.stored(`items/${r.id}/record`).supplementary[0].reference, "NAC-2");
 });
 
+test("a correction that the store refuses halfway is made again with the same words", async () => {
+  for (const part of ["references/", "/submitted", "/record"]) {
+    const r = await reportable();
+    const at = { reportedAt: "2026-11-05T09:59:00Z" };
+    await r.quarantine.recordReport(r.id, { reference: "NAC-1", ...at }, "admin:1");
+    const correct = () => r.quarantine.correctReference(r.id, { from: "NAC-1", to: "NCA-1" }, "admin:1");
+    const rule = refusing(r.client);
+    rule.refused = (name) => name.includes(part);
+    await assert.rejects(correct(), /the bucket is away/);
+    rule.refused = () => false;
+    await correct();
+    const stored = (name) => JSON.parse(unseal(KEY, name, r.client.objects.get(name)).toString("utf8"));
+    assert.equal((await r.item()).report.reference, "NCA-1", part);
+    assert.equal(stored(`references/${r.id}`).reference, "NCA-1", part);
+    assert.equal(stored(`items/${r.id}/submitted`).reference, "NCA-1", part);
+  }
+});
+
 test("the mistyped reference of an item whose record cannot be opened is corrected beside it", async () => {
   const d = await withDamaged();
   const record = d.client.objects.get(`items/${d.damaged}/record`);

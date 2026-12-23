@@ -39,6 +39,7 @@ let alerts, hookAnswer, hookPauses, onAlert;
 let lines, counted, stopCounting;
 let known, away;
 let cdnAsked = 0;
+let refusesDeletes = false;
 /** Whether the store stops in the middle of this read. */
 let stalls;
 
@@ -86,8 +87,9 @@ before(async () => {
       return res.end(req.method === "GET" ? object.body : "");
     }
     if (req.method === "DELETE") {
-      objects.delete(name);
-      res.writeHead(204);
+      const isRefused = refusesDeletes;
+      if (!isRefused) objects.delete(name);
+      res.writeHead(isRefused ? 403 : 204);
       return res.end();
     }
     const metadata = Object.fromEntries(
@@ -133,6 +135,7 @@ beforeEach(() => {
   objects = new Map();
   puts = [];
   beforePut = () => false;
+  refusesDeletes = false;
   stalls = () => false;
   served = PICTURE;
   alerts = [];
@@ -1528,6 +1531,40 @@ it("an asset that is still there half a day after it matched is looked at and re
   await files.settled();
   assert.equal(alerts.length, 1);
   assert.equal(bucket.items().length, 1);
+});
+
+it("of an asset that the quarantine has, only the delete is repeated, however late and by whatever process", async () => {
+  await storeUnchecked();
+  learn();
+  const notes = sharedNotes();
+  const bucket = quarantineBucket();
+  const { quarantine } = bucket;
+  refusesDeletes = true;
+  const finder = pod(notes, { quarantine });
+  await assert.rejects(mayHandOut(finder), withheld());
+  await finder.settled();
+  assert.equal(bucket.items().length, 1);
+  assert.equal(objects.size, 1, "the store refused the delete");
+  const [[key, note]] = notes.kept;
+  assert.match(note, /^withheld:csam:\d+:kept$/);
+
+  notes.kept.set(key, `withheld:csam:${Date.now() - 13 * HOUR}:kept`);
+  const { seenFiles, frameHasher } = hashing();
+  const later = pod(notes, { quarantine, frameHasher });
+  await assert.rejects(mayHandOut(later), withheld());
+  await later.settled();
+  assert.equal(objects.size, 1);
+  assert.ok(lines.some((line) => line.includes("could not be deleted")));
+  refusesDeletes = false;
+  const last = pod(notes, { quarantine, frameHasher });
+  await assert.rejects(mayHandOut(last), withheld());
+  await last.settled();
+  assert.equal(objects.size, 0);
+  assert.equal(await mayHandOut(last), false);
+  assert.deepEqual(
+    [seenFiles.length, alerts.length, bucket.items().length],
+    [0, 1, 1],
+  );
 });
 
 it("while the notes are away a stored asset is checked at each use, and nothing is handed out without a verdict", async () => {

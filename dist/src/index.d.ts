@@ -140,9 +140,10 @@ export default class FileStorage {
     /**
      * An asset matched: from now on this process hands out none of its stored
      * copies, and no other process that has the same `checkNotes` does. Resolves
-     * with whether that is noted for all of them.
+     * with whether that is noted for all of them. `isKept`: the quarantine has
+     * the file, which stays noted.
      */
-    noteWithheld(names: string[], category: string): Promise<boolean>;
+    noteWithheld(names: string[], category: string, isKept?: boolean): Promise<boolean>;
     /**
      * While the notes are away: again each minute, as long as this process may
      * still be putting the file in quarantine.
