@@ -15,7 +15,7 @@ the matcher.
 |---|---|---|
 | Match | Nothing is stored except an empty marker object. Reported. Throws `FileWithheld`. | Not returned. Reported. Throws `FileWithheld`. The stored copy is marked as withheld at once, and replaced by the empty marker (under the names of both plans) when the quarantine has the file. |
 | Could not be checked (matcher or hasher down, busy, image too large or undecodable) | Stored, without a "clear" mark | Throws `FileWithheld("unchecked")` unless the file was marked clear when stored. `FILE_SCAN_FAIL_MODE=open` returns it instead. |
-| No credentials (`FILE_SCAN_FAIL_MODE` not `open`) | Stored, without a "clear" mark | Throws `FileWithheld("unchecked")` for every image, also one marked clear before. |
+| No credentials (`FILE_SCAN_FAIL_MODE` not `open`) | Stored, without a "clear" mark. With a `key` (an asset, read without a check): nothing is stored, throws `FileWithheld("unchecked")`. | Throws `FileWithheld("unchecked")` for every image, also one marked clear before. |
 | Clear | Stored, marked clear | Returned |
 | Not an image | Stored | Returned |
 
@@ -84,7 +84,8 @@ To use another matching service, implement `Matcher` (`lookup(hash)` returning
 a match or null) and pass `new Scanner({ matcher })`.
 
 With no credentials, the start logs `[FILE SCAN] NOT WORKING: no credentials`
-as an error, and a `FileStorage` stores images unmarked and hands none out.
+as an error, and a `FileStorage` hands no image out: attachments are stored
+unmarked and withheld when read, images of assets are not stored.
 Other files are as before. Only `FILE_SCAN_FAIL_MODE=open` hands images out
 unchecked, and the line at the start says so. `scannerFromEnv` returns
 `undefined` then: a caller that uses it directly must refuse images itself, or
@@ -157,15 +158,22 @@ A report that is about to go to the NCA is noted on the item first
 cannot be written, that note stays: `system:` actors do not send the item
 again, because the NCA may have it. `noteUnknownResult(id, actor)` makes it a
 failure for a person to settle once it is 10 minutes old, and returns true that
-one time, so that the host can alert.
+one time, so that the host can alert. False when that could not be written: the
+next round tries again.
+
+A part of an item that is damaged does not stop a report: it is left out, named
+under `not_available`, and `get` lists it in `unreadable_parts`. When the file
+itself is damaged, the report goes out without it (`withoutFile`). A reference
+can be recorded by hand in both cases.
 
 An item that a report of the same attachment covers gets an object
-`covered-by`, so that this holds when the reported item is damaged later. The
-item's own record is not written for it.
+`covered-by`, so that this holds when the reported item is damaged later, or
+deleted when its time is over (a copy found later is kept longer). The item's
+own record is not written for it.
 
 The same file can be here twice, as `csam` and under another category. The
 other item is not CSEA content by its category, but its file is.
-`csamTwin(item, items)` names the csam item, and `deleteUnreported` refuses the
+`csamTwin(item, items)` gives the id of the csam item, and `deleteUnreported` refuses the
 other one. A host that clears items of other categories after a time leaves out
 those with a twin, and clears nothing in a round in which an item is
 `unreadable`: that one could be the twin.

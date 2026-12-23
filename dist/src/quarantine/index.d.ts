@@ -191,6 +191,8 @@ export type QuarantineSummary = Omit<QuarantineRecord, "relevant_data">;
 export type QuarantineItem = QuarantineRecord & {
     /** Parts added after the match, by name (`website`, ...). */
     relevant_data_parts: Record<string, unknown>;
+    /** Parts that are here and cannot be opened: named in a report, not in it. */
+    unreadable_parts?: string[];
     /** The report as it was submitted, once it has been. */
     submitted?: unknown;
 };
@@ -380,6 +382,11 @@ export declare class Quarantine {
     get(id: string, actor: string): Promise<QuarantineItem>;
     private readItem;
     /**
+     * A part of an item, or undefined when it can never be opened: one damaged
+     * part must not stop a report, or the record that one was made.
+     */
+    private openable;
+    /**
      * Add relevant data to an item after the match, under a name: the website
      * adds what it holds (archive rows, cases, tickets) to a bot's match.
      */
@@ -542,20 +549,24 @@ export declare class Quarantine {
     autoReportBlocker(record: QuarantineSummary, others?: QuarantineSummary[]): string | null;
     /**
      * The item whose report covers this one: the earliest of the same
-     * attachment. One that is itself not reported covers nothing. One whose
-     * record cannot be opened any more covers what it was seen to cover before.
+     * attachment. One that is itself not reported covers nothing. What was noted
+     * once (`covered-by`, only for one that was reported) holds also when that
+     * item's record cannot be opened any more, or when its time is over.
      */
     private coveredBy;
     /**
      * The csam item of the same attachment, for an item of another category: the
      * same file, classified twice. That file is CSEA content whatever this item
-     * says, so this one is not cleared as if it were not.
+     * says, so this one is not cleared as if it were not. Its id: once reported,
+     * it counts also when its own time is over.
      */
-    csamTwin(record: QuarantineSummary, others: QuarantineSummary[]): QuarantineSummary | undefined;
+    csamTwin(record: QuarantineSummary, others: QuarantineSummary[]): string | undefined;
+    private csamItemOf;
     /**
      * Notes for each item which report covers it, when that is first seen, so
-     * that it holds if the reported item's record is damaged later. In an object
-     * of its own: the item's record may be changed by somebody at this moment.
+     * that it holds if the reported item is damaged or deleted later (the copy
+     * may be a later one, and is kept longer). In an object of its own: the
+     * item's record may be changed by somebody at this moment.
      */
     private noteCovered;
     private coverOf;
@@ -596,12 +607,15 @@ export declare class Quarantine {
      * next round knows that the NCA may have it.
      */
     private startSending;
-    /** Keeps a failure on the item. Never throws: the failure itself is what counts. */
+    /**
+     * Keeps a failure on the item, and says whether it could. Never throws: the
+     * failure itself is what counts.
+     */
     private noteFailure;
     /**
      * A report that was being sent when the process ended, or whose result could
      * not be written, becomes a failure that a person has to settle. True when
-     * it did now, so that somebody is told once.
+     * that was written now, so that somebody is told once.
      */
     noteUnknownResult(id: string, actor: string): Promise<boolean>;
     /** Whether a report whose sending began then may still be under way. */

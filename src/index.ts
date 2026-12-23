@@ -507,6 +507,22 @@ export default class FileStorage {
                 scanned.stream.destroy();
                 throw new FileWithheld(scanned.verdict.category, "store");
               }
+              // An asset is handed out without a second look: with no check at
+              // all in this process it is not stored.
+              if (
+                scanned.verdict.status === "error" &&
+                key != null &&
+                scanner.unavailable &&
+                scanner.failClosed
+              ) {
+                scanned.stream.destroy();
+                scanner.noteUnchecked(
+                  scanned.verdict.reason,
+                  "store",
+                  "withheld",
+                );
+                throw new FileWithheld("unchecked", "store");
+              }
               // An image that could not be checked this time must not replace
               // the marker left when an earlier download of it matched (a
               // message edit downloads every attachment again).

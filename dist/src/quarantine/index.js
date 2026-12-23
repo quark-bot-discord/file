@@ -501,17 +501,41 @@ export class Quarantine {
     async readItem(id) {
         const record = await this.readRecord(id);
         const parts = {};
+        const unreadable = [];
+        const read = async (name, part) => {
+            const found = await this.openable(id, part, () => this.getJson(name));
+            if (!found)
+                unreadable.push(part);
+            return found?.value ?? undefined;
+        };
         for (const name of await this.listNames(`items/${id}/relevant/`)) {
-            const plain = await this.getSealed(name);
-            if (plain)
-                parts[name.slice(`items/${id}/relevant/`.length)] = JSON.parse(plain.toString("utf8"));
+            const part = name.slice(`items/${id}/relevant/`.length);
+            const value = await read(name, part);
+            if (value !== undefined)
+                parts[part] = value;
         }
-        const submitted = await this.getSealed(`items/${id}/submitted`);
+        const submitted = await read(`items/${id}/submitted`, "submitted");
         return {
             ...record,
             relevant_data_parts: parts,
-            submitted: submitted ? JSON.parse(submitted.toString("utf8")) : undefined,
+            ...(unreadable.length ? { unreadable_parts: unreadable } : {}),
+            submitted,
         };
+    }
+    /**
+     * A part of an item, or undefined when it can never be opened: one damaged
+     * part must not stop a report, or the record that one was made.
+     */
+    async openable(id, part, read) {
+        try {
+            return { value: await read() };
+        }
+        catch (error) {
+            if (!(error instanceof QuarantineUnreadable))
+                throw error;
+            console.error(`[FILE SCAN] quarantine: ${part} of ${id} cannot be opened: ${error.message}`);
+            return undefined;
+        }
     }
     /**
      * Add relevant data to an item after the match, under a name: the website
@@ -618,7 +642,7 @@ export class Quarantine {
         if (!twin && actor.startsWith("system:") && all.some((o) => o.unreadable))
             throw new Error("An item cannot be read, and it may be this file: nothing is deleted automatically until that is settled");
         if (twin)
-            throw new Error(`The same file is item ${twin.id}, classified csam: this one is kept with it`);
+            throw new Error(`The same file is item ${twin}, classified csam: this one is kept with it`);
         for (const name of await this.listNames(`items/${id}/`))
             if (name !== `items/${id}/record`)
                 await this.remove(name);
@@ -643,11 +667,15 @@ export class Quarantine {
      * earlier reports about the same user or image, and the file's EXIF.
      */
     async fieldsFor(item, app = {}) {
-        const content = await this.getSealed(`items/${item.id}/content`);
+        const content = await this.openable(item.id, "content", () => this.getSealed(`items/${item.id}/content`));
         return reportFieldsOf(item, {
             ...app,
             previousReports: await this.previousReports(item),
-            exif: content ? await exifOf(content) : { error: "the file is not held" },
+            exif: !content
+                ? { error: "the stored file cannot be read" }
+                : content.value
+                    ? await exifOf(content.value)
+                    : { error: "the file is not held" },
         });
     }
     /**
@@ -764,7 +792,7 @@ export class Quarantine {
             return "set the priority first: a report received by hand may describe a child at risk now (priority 1 or 2)";
         const twin = this.csamTwin(record, others);
         if (twin)
-            return `same file as ${twin.id}, which is csam`;
+            return `same file as ${twin}, which is csam`;
         if (!record.intake && record.detection.category !== "csam")
             return `classified ${record.detection.category}: decide by hand whether it is reportable`;
         const covering = this.coveredBy(record, others);
@@ -772,8 +800,9 @@ export class Quarantine {
     }
     /**
      * The item whose report covers this one: the earliest of the same
-     * attachment. One that is itself not reported covers nothing. One whose
-     * record cannot be opened any more covers what it was seen to cover before.
+     * attachment. One that is itself not reported covers nothing. What was noted
+     * once (`covered-by`, only for one that was reported) holds also when that
+     * item's record cannot be opened any more, or when its time is over.
      */
     coveredBy(record, others) {
         const attachment = attachmentOf(record);
@@ -783,31 +812,40 @@ export class Quarantine {
             (o.report || o.intake || o.detection.category === "csam") &&
             (o.report ||
                 o.detected_at < record.detected_at ||
-                (o.detected_at === record.detected_at && o.id < record.id))) ?? others.find((o) => o.unreadable && o.id === record.nca?.covered_by));
+                (o.detected_at === record.detected_at && o.id < record.id))) ?? (record.nca?.covered_by ? { id: record.nca.covered_by } : undefined));
     }
     /**
      * The csam item of the same attachment, for an item of another category: the
      * same file, classified twice. That file is CSEA content whatever this item
-     * says, so this one is not cleared as if it were not.
+     * says, so this one is not cleared as if it were not. Its id: once reported,
+     * it counts also when its own time is over.
      */
     csamTwin(record, others) {
-        const attachment = attachmentOf(record);
-        if (!attachment || record.intake || record.detection.category === "csam")
+        if (record.intake || record.detection.category === "csam")
             return undefined;
-        return others.find((o) => attachmentOf(o) === attachment && o.detection.category === "csam");
+        return (this.csamItemOf(record, others)?.id ??
+            others.find((o) => o.id === record.id)?.nca?.covered_by);
+    }
+    csamItemOf(record, others) {
+        const attachment = attachmentOf(record);
+        const same = others.filter((o) => !!attachment &&
+            attachmentOf(o) === attachment &&
+            o.detection.category === "csam");
+        return same.find((o) => o.report) ?? same[0];
     }
     /**
      * Notes for each item which report covers it, when that is first seen, so
-     * that it holds if the reported item's record is damaged later. In an object
-     * of its own: the item's record may be changed by somebody at this moment.
+     * that it holds if the reported item is damaged or deleted later (the copy
+     * may be a later one, and is kept longer). In an object of its own: the
+     * item's record may be changed by somebody at this moment.
      */
     async noteCovered(records, actor) {
         for (const record of records) {
             if (record.report || record.unreadable || record.incomplete)
                 continue;
-            if (!record.intake && record.detection.category !== "csam")
-                continue;
-            const covering = this.coveredBy(record, records);
+            const covering = record.intake || record.detection.category === "csam"
+                ? this.coveredBy(record, records)
+                : this.csamItemOf(record, records);
             if (!covering?.report || record.nca?.covered_by === covering.id)
                 continue;
             const by = covering.id;
@@ -1027,7 +1065,10 @@ export class Quarantine {
             };
         });
     }
-    /** Keeps a failure on the item. Never throws: the failure itself is what counts. */
+    /**
+     * Keeps a failure on the item, and says whether it could. Never throws: the
+     * failure itself is what counts.
+     */
     async noteFailure(id, actor, error, at) {
         const kind = ncaFailureKind(error);
         const message = error?.message?.slice(0, 500) ?? String(error);
@@ -1047,22 +1088,23 @@ export class Quarantine {
                 },
             }));
             await this.logDone({ actor, action: "submit_nca_failed", id, detail: message.slice(0, 200) });
+            return true;
         }
         catch (storeError) {
             console.error(`[FILE SCAN] quarantine: the failed report of ${id} (${message}) could not be noted: ${storeError.message}`);
+            return false;
         }
     }
     /**
      * A report that was being sent when the process ended, or whose result could
      * not be written, becomes a failure that a person has to settle. True when
-     * it did now, so that somebody is told once.
+     * that was written now, so that somebody is told once.
      */
     async noteUnknownResult(id, actor) {
         const since = (await this.readRecord(id)).nca?.sending_since;
         if (!since || this.mayBeSending(since))
             return false;
-        await this.noteFailure(id, actor, new Error(`it was being sent at ${since.slice(0, 16).replace("T", " ")} UTC, and how that ended is not known`), since);
-        return true;
+        return this.noteFailure(id, actor, new Error(`it was being sent at ${since.slice(0, 16).replace("T", " ")} UTC, and how that ended is not known`), since);
     }
     /** Whether a report whose sending began then may still be under way. */
     mayBeSending(since) {
@@ -1224,9 +1266,8 @@ export class Quarantine {
             }
             fresh.expires_at = later(fresh.expires_at, addDays(at, RETENTION_DAYS));
             await this.writeRecord(fresh);
-            const keptPlain = await this.getSealed(`references/${id}`);
-            if (keptPlain) {
-                const kept = JSON.parse(keptPlain.toString("utf8"));
+            const kept = (await this.openable(id, "reference", () => this.getJson(`references/${id}`)))?.value;
+            if (kept) {
                 kept.supplementary = [...(kept.supplementary ?? []), result.referralFriendlyID];
                 kept.expires_at = later(kept.expires_at, addDays(at, REFERENCE_RETENTION_DAYS));
                 await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
@@ -1546,6 +1587,10 @@ export function reportFieldsOf(item, extra = {}) {
         notAvailable.push("Discord account: not known for this file");
     if (!s.guild_name)
         notAvailable.push("Server name: not known at the time");
+    const damaged = ("unreadable_parts" in item && item.unreadable_parts) || [];
+    for (const part of damaged)
+        if (part !== "submitted")
+            notAvailable.push(`Relevant data, part "${part}": Quark's stored copy is damaged and cannot be read`);
     if (extra.exif && "tags" in extra.exif && !extra.exif.tags && !extra.exif.raw_base64)
         notAvailable.push("EXIF data: none in the file");
     const previous = extra.previousReports ?? [];

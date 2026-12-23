@@ -1083,6 +1083,31 @@ it("without credentials no image is handed out, and the start says so", async ()
   assert.deepEqual(await read(files), served);
 });
 
+it("without credentials an image of an asset is not stored at all, because it is read without a check", async () => {
+  const asset = { key: "mavatar" };
+  const files = await withoutCredentials();
+  await assert.rejects(copy(files, asset), (error) => {
+    assert.deepEqual([error.reason, error.stage], ["unchecked", "store"]);
+    return withheld("unchecked")(error);
+  });
+  assert.equal(objects.size, 0);
+  assert.equal(
+    seen("unchecked", {
+      stage: "store",
+      outcome: "withheld",
+      reason: "no_credentials",
+    }),
+    1,
+  );
+
+  await copy(await withoutCredentials({ FILE_SCAN_FAIL_MODE: "open" }), asset);
+  assert.equal(objects.size, 1);
+  served = randomBytes(5000);
+  objects.clear();
+  await copy(files, asset);
+  assert.equal(objects.size, 1, "other files are as before");
+});
+
 it("without credentials only an explicit open fail mode hands images out", async () => {
   for (const [mode, open] of [
     ["closed", false],
