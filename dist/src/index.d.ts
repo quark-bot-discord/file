@@ -6,13 +6,22 @@ import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
 import { FileWithheld, Scanner } from "./scan/index.js";
-import type { DetectionEvidence } from "./scan/index.js";
+import type { DetectionEvidence, Verdict } from "./scan/index.js";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 export { checkMaxAttachmentSize, sortFiles, NoSuchKey, _fetchFile, _downloadFile, FileWithheld, Scanner, };
 export { ArachnidShieldMatcher, onScanCount, scanCounts, scanCredentialsSet, scannerFromEnv, } from "./scan/index.js";
 export { Quarantine, QuarantineNotFound, quarantineFromEnv, reportFieldsOf, } from "./quarantine/index.js";
 export type { QuarantineRecord, QuarantineSubject, QuarantineSummary, } from "./quarantine/index.js";
 export type { Detection, DetectionEvidence, Match, Matcher, ScanCountListener, ScanCountName, ScanStage, Verdict, WithheldReason, } from "./scan/index.js";
+/**
+ * What the checks of stored assets found, kept by the host where all its
+ * processes see it, for as long as the store keeps a file. A key names the
+ * object and its bytes. Both may reject.
+ */
+export interface CheckNotes {
+    get(key: string): Promise<string | null | undefined>;
+    set(key: string, note: string): Promise<unknown>;
+}
 export default class FileStorage {
     downloadIp?: string;
     encryptionSecret?: string;
@@ -28,7 +37,13 @@ export default class FileStorage {
     storeTimeoutMs: number;
     /** Object names of matched files, and their category. */
     private withheldNames;
-    constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }: {
+    checkNotes?: CheckNotes;
+    /** Assets that are being checked before they are handed out, by name. */
+    private assetChecks;
+    /** Names of assets that this process found to match, and since when. */
+    private withheldAssets;
+    private noteFailedAt;
+    constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, checkNotes, }: {
         s3Url: string;
         s3FileBucket: string;
         s3AccessKeyId: string;
@@ -52,6 +67,8 @@ export default class FileStorage {
          * it off whatever the environment says.
          */
         scanner?: Scanner | null;
+        /** Where the results of the checks of stored assets are kept, if at all. */
+        checkNotes?: CheckNotes;
     });
     uploadStream({ Bucket, Key, Metadata, }: {
         Bucket: string;
@@ -95,14 +112,47 @@ export default class FileStorage {
     context?: Record<string, string>, 
     /** As for downloadFile. */
     evidence?: Omit<DetectionEvidence, "content">): Promise<{
-        stream: NodeJS.ReadableStream;
+        stream: Readable | NodeJS.ReadableStream;
         size: number | undefined;
         name: string;
-    } | {
-        stream: Readable;
-        size: number | undefined;
-        name: string;
+        etag: string | undefined;
+        mark: string | undefined;
     }>;
+    /** fetchFile, with the verdict, and `close` for a file that is not read. */
+    private open;
+    /**
+     * Whether an asset is stored and may be handed out by its address, to a
+     * reader that makes no check. It may when it passed the check at its upload,
+     * or when that is in `checkNotes`; any other is checked now. The verdict
+     * decides: a note saves the next check, no more. Rejects with FileWithheld
+     * when it matches (dealt with as in fetchFile), or could not be checked.
+     * Callers at the same time share one check.
+     */
+    mayHandOut(guild_id: string, channel_id: string, attachment_id: string, file_size: number, quark_premium: boolean, key?: string | null, extendedExpiration?: boolean): Promise<boolean>;
+    /**
+     * Notes what the check of these bytes of a stored asset found, so that they
+     * are handed out from now on without another. Nothing for a match
+     * (`noteWithheld`) or an error, and never over a note that it matched.
+     * Never rejects: a note that is missing costs a check. Resolves with
+     * whether it is there.
+     */
+    noteChecked(name: string, etag: string | undefined, verdict: Verdict): Promise<boolean>;
+    /**
+     * An asset matched: from now on this process hands out none of its stored
+     * copies, and no other process that has the same `checkNotes` does. Resolves
+     * with whether that is noted for all of them. `isKept`: the quarantine has
+     * the file, which stays noted.
+     */
+    noteWithheld(names: string[], category: string, isKept?: boolean): Promise<boolean>;
+    /**
+     * While the notes are away: again each minute, as long as this process may
+     * still be putting the file in quarantine.
+     */
+    private noteWithheldLater;
+    private readNote;
+    private writeNote;
+    /** Counted each time, and logged at most once a minute. */
+    private noteFailed;
     /**
      * The names a file can be stored under. The name says which plan the server
      * had when the file was saved; the plan it has now comes first.

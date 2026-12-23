@@ -9,6 +9,7 @@ import { fetchFile as _fetchFile } from "./core/fetchFile.js";
 import { checkMaxAttachmentSize } from "./util/checkMaxAttachmentSize.js";
 import { sortFiles } from "./util/sortFiles.js";
 import { within } from "./util/within.js";
+import { count } from "./scan/counts.js";
 import { FileWithheld, Scanner, scannerFromEnv, scannerWithoutCredentials, } from "./scan/index.js";
 import https from "https";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
@@ -59,6 +60,7 @@ function isExpiredLink(url) {
     return expires ? parseInt(expires, 16) * 1000 < Date.now() : false;
 }
 /** The store says that the object is not there. */
+const etagOf = ({ ETag }) => ETag?.replace(/"/g, "") || undefined;
 const isMissing = (error) => error?.name === "NotFound" ||
     error?.name === "NoSuchKey" ||
     error?.$metadata?.httpStatusCode === 404;
@@ -97,21 +99,52 @@ const KEY_VERSION_METADATA = "kv";
 const WITHHELD_METADATA = "withheld";
 /** Stored copies this process knows to be withheld, whatever the store says. */
 const MAX_WITHHELD_NAMES = 10000;
-/** S3 user-metadata key set to "clear" on a file that passed the check when stored. */
+/**
+ * S3 user-metadata key set to "clear" on a file that passed the check when
+ * stored. An asset also gets the reason why there was nothing to compare
+ * (`featureless`, `not_image`): it is handed out without a second look, so
+ * what is on it must say that it was looked at.
+ */
 const SCAN_METADATA = "scan";
+const markOf = (verdict) => verdict.status === "clear"
+    ? "clear"
+    : verdict.status === "skipped"
+        ? verdict.reason
+        : undefined;
+/** Longest wait for one note. */
+const NOTE_MS = 2000;
+/** How long the process that found a match goes on to put it in quarantine. */
+const EVIDENCE_TRIED_MS = 12 * 60 * 60 * 1000;
+const isPassed = (note) => note === "clear" || note === "featureless" || note === "not_image";
+const withheldBy = (note) => {
+    const [kind, category, at, kept] = note?.split(":") ?? [];
+    if (kind !== "withheld")
+        return undefined;
+    return {
+        category: category || "withheld",
+        at: Number(at) || 0,
+        isKept: kept === "kept",
+    };
+};
 /** A member's avatar (key `mavatar`) is stored under the member's own id. */
 const assetUser = (key, ownerId) => key === "mavatar" ? String(ownerId) : undefined;
 /** Assets are given one fixed size, which says nothing about the file. */
 const declaredBytes = (key, size) => key == null ? size : undefined;
 export default class FileStorage {
-    constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, }) {
+    constructor({ s3Url, s3FileBucket, s3AccessKeyId, s3SecretAccessKey, s3Region, fileExpirationDaysStandard, fileExpirationDaysExtended, fileExpirationDaysUltraExtended, downloadIp, encryptionSecret, scanner, checkNotes, }) {
         /** Every wait between tries goes through this. */
         this.wait = sleep;
         /** Longest wait for one answer of the store about a file that matched. */
         this.storeTimeoutMs = 30000;
         /** Object names of matched files, and their category. */
         this.withheldNames = new Map();
+        /** Assets that are being checked before they are handed out, by name. */
+        this.assetChecks = new Map();
+        /** Names of assets that this process found to match, and since when. */
+        this.withheldAssets = new Map();
+        this.noteFailedAt = -Infinity;
         this.downloadIp = downloadIp;
+        this.checkNotes = checkNotes;
         this.scanner =
             scanner === null
                 ? undefined
@@ -270,6 +303,15 @@ export default class FileStorage {
         const keyVersion = this.encryptionSecret && key == null ? 2 : 1;
         const { key: encryptionKey, iv: encryptionIv } = this.getEncryptionKeys(guild_id, channel_id, attachment_id, file_size, keyVersion);
         const scanner = this.scanner;
+        // An asset is handed out without a second look: what could not be checked
+        // is not stored. While the service is down nobody waits to be told so.
+        const mustBeChecked = key != null && !!scanner?.failClosed;
+        const refuseUnchecked = (reason) => {
+            scanner?.noteUnchecked(reason, "store", "withheld");
+            return new FileWithheld("unchecked", "store");
+        };
+        if (mustBeChecked && scanner?.matcher.isPaused)
+            throw refuseUnchecked("matcher_unavailable");
         for (let attempt = 1;; attempt++) {
             // Set by the callback below; a property so the compiler does not assume
             // it is still undefined afterwards. New each try: it describes the bytes
@@ -278,7 +320,7 @@ export default class FileStorage {
             try {
                 let stream = await _downloadFile(url, encryptionKey, encryptionIv, this.downloadIp, scanner &&
                     (async (body) => {
-                        const scanned = await scanner.scanStream(body, file_size, "store");
+                        const scanned = await scanner.scanStream(body, file_size, "store", { isOptional: key != null });
                         scan.verdict = scanned.verdict;
                         if (scanned.verdict.status === "match")
                             scan.file = scanned.file;
@@ -286,15 +328,9 @@ export default class FileStorage {
                             scanned.stream.destroy();
                             throw new FileWithheld(scanned.verdict.category, "store");
                         }
-                        // An asset is handed out without a second look: with no check at
-                        // all in this process it is not stored.
-                        if (scanned.verdict.status === "error" &&
-                            key != null &&
-                            scanner.unavailable &&
-                            scanner.failClosed) {
+                        if (scanned.verdict.status === "error" && mustBeChecked) {
                             scanned.stream.destroy();
-                            scanner.noteUnchecked(scanned.verdict.reason, "store", "withheld");
-                            throw new FileWithheld("unchecked", "store");
+                            throw refuseUnchecked(scanned.verdict.reason);
                         }
                         // An image that could not be checked this time must not replace
                         // the marker left when an earlier download of it matched (a
@@ -323,8 +359,9 @@ export default class FileStorage {
                 // The key derivation needs the original size; kept so an admin can
                 // read the copy back for the quarantine (`file/attachments`).
                 metadata.sz = String(file_size);
-                if (scan.verdict?.status === "clear")
-                    metadata[SCAN_METADATA] = "clear";
+                const mark = scan.verdict && markOf(scan.verdict);
+                if (mark && (mark === "clear" || key != null))
+                    metadata[SCAN_METADATA] = mark;
                 const upload = this.uploadFrom(stream, {
                     Bucket: this.s3FileBucket,
                     Key: fileName,
@@ -335,8 +372,10 @@ export default class FileStorage {
                 const stored = await upload;
                 if (scan.verdict?.status === "error")
                     scanner?.noteUnchecked(scan.verdict.reason, "store", "stored");
-                if (scan.verdict?.status === "clear")
+                if (scan.verdict?.status === "clear") {
                     this.withheldNames.delete(fileName);
+                    this.withheldAssets.delete(fileName);
+                }
                 return stored;
             }
             catch (error) {
@@ -394,6 +433,13 @@ export default class FileStorage {
     context, 
     /** As for downloadFile. */
     evidence) {
+        const { stream, size, name, etag, mark } = await this.open(guild_id, channel_id, attachment_id, file_size, quark_premium, key, extendedExpiration, context, evidence);
+        return { stream, size, name, etag, mark };
+    }
+    /** fetchFile, with the verdict, and `close` for a file that is not read. */
+    async open(guild_id, channel_id, attachment_id, file_size, quark_premium, key, extendedExpiration, context, evidence, 
+    /** That it passed when it was stored is not enough. */
+    needsVerdict = false) {
         const names = this.planNames(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration);
         // An asset is read under the name in its row and no other.
         const { raw, fileName } = await this.fetchStored(key == null ? names : names.slice(0, 1), key == null && isRecentSnowflake(attachment_id));
@@ -443,27 +489,37 @@ export default class FileStorage {
          * ordinary rejection the existing `catch` around every call already
          * handles.
          */
+        const about = {
+            size: raw.ContentLength,
+            name: fileName,
+            etag: etagOf(raw),
+            /** What the check at its upload found, if that is on it. */
+            mark: raw.Metadata?.[SCAN_METADATA],
+        };
+        const closeRaw = () => {
+            // @ts-ignore the Node body is a Readable
+            raw.Body?.destroy?.();
+        };
         if (!scanner) {
             await primeStream(stream);
-            return {
-                stream,
-                size: raw.ContentLength,
-                name: fileName,
+            const close = () => {
+                stream.destroy();
+                closeRaw();
             };
+            return { ...about, stream, close, verdict: undefined };
         }
         // Checked again here because the database of known material grows: a
         // file that was clear when stored may match by the time it is re-uploaded.
         // Reading the first bytes also does what primeStream does above.
         const scanned = await scanner
-            .scanStream(stream, file_size, "reupload")
+            .scanStream(stream, file_size, "reupload", { isOptional: key != null })
             .catch((error) => {
             throw withheld ? new FileWithheld(withheld, "reupload") : error;
         });
         const verdict = scanned.verdict;
         const drop = () => {
             scanned.stream.destroy();
-            // @ts-ignore the Node body is a Readable
-            raw.Body.destroy?.();
+            closeRaw();
         };
         if (verdict.status === "match") {
             drop();
@@ -485,7 +541,7 @@ export default class FileStorage {
             throw new FileWithheld(withheld, "reupload");
         }
         if (verdict.status === "error") {
-            const passed = raw.Metadata?.[SCAN_METADATA] === "clear";
+            const passed = !needsVerdict && raw.Metadata?.[SCAN_METADATA] === "clear";
             if (scanner.failClosed && (!passed || scanner.unavailable)) {
                 drop();
                 scanner.noteUnchecked(verdict.reason);
@@ -493,11 +549,165 @@ export default class FileStorage {
             }
             scanner.noteUnchecked(verdict.reason, "reupload", passed ? "returned_checked_before" : "returned");
         }
-        return {
-            stream: scanned.stream,
-            size: raw.ContentLength,
-            name: fileName,
+        return { ...about, stream: scanned.stream, close: drop, verdict };
+    }
+    /**
+     * Whether an asset is stored and may be handed out by its address, to a
+     * reader that makes no check. It may when it passed the check at its upload,
+     * or when that is in `checkNotes`; any other is checked now. The verdict
+     * decides: a note saves the next check, no more. Rejects with FileWithheld
+     * when it matches (dealt with as in fetchFile), or could not be checked.
+     * Callers at the same time share one check.
+     */
+    async mayHandOut(guild_id, channel_id, attachment_id, file_size, quark_premium, key = null, extendedExpiration = false) {
+        const scanner = this.scanner;
+        const refuseUnchecked = (reason) => {
+            scanner?.noteUnchecked(reason);
+            return new FileWithheld("unchecked", "reupload");
         };
+        if (scanner?.unavailable && scanner.failClosed)
+            throw refuseUnchecked(scanner.unavailable);
+        const name = this.getFileName(attachment_id, channel_id, guild_id, quark_premium, key, extendedExpiration);
+        const stored = await this.stored(name);
+        if (!stored)
+            return false;
+        // A note that it matched wins over the mark of its upload. Without an
+        // answer nobody knows whether there is one, so the file is checked.
+        let note;
+        let isUnsure = false;
+        try {
+            note = await this.readNote(name, stored.etag);
+        }
+        catch (error) {
+            isUnsure = true;
+            this.noteFailed(error);
+        }
+        const noted = withheldBy(note);
+        const withheld = noted?.isKept
+            ? noted
+            : (this.withheldAssets.get(name) ?? noted);
+        if (withheld?.isKept) {
+            // Its copy could not be deleted then. Nothing is reported again.
+            const gone = this.emptyStored([name], withheld.category, true).catch((error) => console.error(`[FILE SCAN] ${name} is in quarantine, and its stored copy could not be deleted: ${error.message}`));
+            void scanner?.track(gone);
+        }
+        if (withheld &&
+            (withheld.isKept || Date.now() - withheld.at < EVIDENCE_TRIED_MS))
+            throw new FileWithheld(withheld.category, "reupload");
+        if (!scanner) {
+            if (withheld)
+                throw new FileWithheld(withheld.category, "reupload");
+            return true;
+        }
+        const { [SCAN_METADATA]: mark, [WITHHELD_METADATA]: marker } = stored.metadata;
+        if (!withheld && !isUnsure && !marker && (mark || isPassed(note)))
+            return true;
+        const running = this.assetChecks.get(name);
+        if (running)
+            return running;
+        if (scanner.failClosed && scanner.matcher.isPaused)
+            throw refuseUnchecked("matcher_unavailable");
+        const verdictNow = (async () => {
+            const file = await this.open(guild_id, channel_id, attachment_id, file_size, quark_premium, key, extendedExpiration, undefined, undefined, true);
+            file.close();
+            // Still there long after it matched: the quarantine may not have it, so
+            // it was looked at once more. It is not handed out for that.
+            if (withheld)
+                throw new FileWithheld(withheld.category, "reupload");
+            return file;
+        })();
+        const check = verdictNow.then(() => true);
+        this.assetChecks.set(name, check);
+        void scanner.track(verdictNow
+            .then(({ etag, verdict }) => verdict ? this.noteChecked(name, etag, verdict) : false)
+            .catch(() => { })
+            .finally(() => this.assetChecks.delete(name)));
+        return check;
+    }
+    /**
+     * Notes what the check of these bytes of a stored asset found, so that they
+     * are handed out from now on without another. Nothing for a match
+     * (`noteWithheld`) or an error, and never over a note that it matched.
+     * Never rejects: a note that is missing costs a check. Resolves with
+     * whether it is there.
+     */
+    async noteChecked(name, etag, verdict) {
+        const mark = markOf(verdict);
+        if (!mark || !etag || !this.checkNotes)
+            return false;
+        try {
+            const note = await this.readNote(name, etag);
+            if (withheldBy(note))
+                return false;
+            if (note !== mark)
+                await this.writeNote(name, etag, mark);
+            return true;
+        }
+        catch (error) {
+            this.noteFailed(error);
+            return false;
+        }
+    }
+    /**
+     * An asset matched: from now on this process hands out none of its stored
+     * copies, and no other process that has the same `checkNotes` does. Resolves
+     * with whether that is noted for all of them. `isKept`: the quarantine has
+     * the file, which stays noted.
+     */
+    async noteWithheld(names, category, isKept = names.some((name) => this.withheldAssets.get(name)?.isKept)) {
+        const at = Date.now();
+        const note = `withheld:${category}:${at}${isKept ? ":kept" : ""}`;
+        if (this.withheldAssets.size >= MAX_WITHHELD_NAMES)
+            this.withheldAssets.clear();
+        for (const name of names)
+            this.withheldAssets.set(name, { category, at, isKept });
+        if (!this.checkNotes)
+            return false;
+        try {
+            for (const name of names)
+                await this.withRetries(async () => {
+                    const etag = (await this.stored(name))?.etag;
+                    if (etag)
+                        await this.writeNote(name, etag, note);
+                });
+            return true;
+        }
+        catch (error) {
+            this.noteFailed(error);
+            return false;
+        }
+    }
+    /**
+     * While the notes are away: again each minute, as long as this process may
+     * still be putting the file in quarantine.
+     */
+    noteWithheldLater(names, category, until = Date.now() + EVIDENCE_TRIED_MS) {
+        const again = async () => {
+            if (await this.noteWithheld(names, category))
+                return;
+            if (Date.now() < until)
+                this.noteWithheldLater(names, category, until);
+        };
+        setTimeout(() => void again(), 60000).unref();
+    }
+    async readNote(name, etag) {
+        if (!this.checkNotes || !etag)
+            return undefined;
+        const note = this.checkNotes.get(`${name}:${etag}`);
+        return (await within(NOTE_MS, "reading a note", note)) ?? undefined;
+    }
+    async writeNote(name, etag, note) {
+        const written = this.checkNotes.set(`${name}:${etag}`, note);
+        await within(NOTE_MS, "writing a note", written);
+        count("notes", { result: "written" });
+    }
+    /** Counted each time, and logged at most once a minute. */
+    noteFailed({ message }) {
+        count("notes", { result: "failed" });
+        if (Date.now() - this.noteFailedAt < 60000)
+            return;
+        this.noteFailedAt = Date.now();
+        console.error(`[FILE SCAN] a note of the checks of stored assets could not be read or written: ${message}. They are checked at each use meanwhile`);
     }
     /**
      * The names a file can be stored under. The name says which plan the server
@@ -550,15 +760,30 @@ export default class FileStorage {
             frames: verdict.frames,
             matches: verdict.matches,
         };
-        void scanner.report(detection, {
+        const report = () => scanner.report(detection, {
             ...evidence,
             content,
             declaredBytes: declaredBytes(key, ids.file_size),
             reload: stage === "reupload" ? () => this.readAgain(object, ids) : undefined,
-            onKept: () => marked.then(() => this.emptyStored(whole, category, key != null)),
+            onKept: async () => {
+                if (key != null)
+                    await this.noteWithheld(names, category, true);
+                await marked;
+                await this.emptyStored(whole, category, key != null);
+            },
         });
-        if (key != null)
+        if (key != null) {
+            // Its readers do not come here. So first of all every process learns
+            // that it is withheld: the quarantine may take hours to have it.
+            const noted = within(NOTE_MS, "noting a match", scanner.track(this.noteWithheld(names, category).then((isNoted) => {
+                if (!isNoted && this.checkNotes)
+                    this.noteWithheldLater(names, category);
+            }))).catch((error) => this.noteFailed(error));
+            void scanner.track(noted.then(report));
+            await noted;
             return;
+        }
+        void report();
         marked = scanner.track(this.withRetries(async () => {
             whole = await this.markStored(names, category, stage);
         }).catch((error) => console.error(`[FILE SCAN] could not mark ${object} as withheld in the store; this process withholds it: ${error.message}`)));
@@ -675,7 +900,11 @@ export default class FileStorage {
                 Bucket: `${this.s3Url}${this.s3FileBucket}`,
                 Key: fileName,
             })));
-            return { metadata: head.Metadata ?? {}, bytes: head.ContentLength };
+            return {
+                metadata: head.Metadata ?? {},
+                bytes: head.ContentLength,
+                etag: etagOf(head),
+            };
         }
         catch (error) {
             if (isMissing(error))

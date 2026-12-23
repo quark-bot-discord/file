@@ -192,6 +192,8 @@ export interface QuarantineRecord {
     referral_id?: string;
     /** The other matches of the uploader that went with it. */
     included?: string[];
+    /** Set when a person recorded its reference by hand. */
+    recorded_by?: string;
   }>;
   /** How it came to Quark when not from the image check. */
   intake?: Intake;
@@ -222,6 +224,11 @@ export interface QuarantineRecord {
     sending_since?: string;
     /** The other matches in the report that is being sent, or may have been. */
     sending_included?: string[];
+    /**
+     * Set when that report is a supplementary one: why it is sent, and
+     * whether the file that the first report lacked goes with it.
+     */
+    sending_supplement?: { reason: string; has_file: boolean };
     /**
      * The last failure. `permanent`: not tried again automatically, because
      * the NCA refused it or because it may have been received (`uncertain`).
@@ -302,6 +309,7 @@ export interface AccessEntry {
     | "export_fields"
     | "export_content"
     | "record_report"
+    | "correct_reference"
     | "set_priority"
     | "set_hold"
     | "add_relevant_data"
@@ -429,8 +437,8 @@ export class QuarantineUnreadable extends Error {
 
 const ITEM_ID = /^([a-z0-9]+)-[0-9a-f]{12}$/;
 
-const CHECK_PORTAL =
-  'Check "Previously submitted reports" on the portal: if it is there, record its reference; if not, use Report to the NCA now';
+const checkPortal = (record: { report?: unknown }) =>
+  `Check "Previously submitted reports" on the portal: if it is there, record its reference; if not, ${record.report ? "send the supplementary report again" : "use Report to the NCA now"}`;
 
 /** `admin:` and a Discord id, or `system:` and a name. */
 const LONGEST_ACTOR = 64;
@@ -448,6 +456,15 @@ interface ItemParts {
 
 type Report = NonNullable<QuarantineRecord["report"]>;
 type Hold = NonNullable<QuarantineRecord["hold"]>;
+type Supplementary = NonNullable<QuarantineRecord["supplementary"]>[number];
+
+/** No report of the item is being sent, or may have been received. */
+const NOTHING_OPEN = {
+  error: undefined,
+  sending_since: undefined,
+  sending_included: undefined,
+  sending_supplement: undefined,
+};
 
 /** What a person recorded for an item whose record cannot be opened. */
 interface ByHand {
@@ -456,6 +473,12 @@ interface ByHand {
 
 /** The reference of a report that is known to be there, and no more. */
 export const UNKNOWN_REFERENCE = "unknown (recorded with another key)";
+
+const cleanReferenceOf = (reference: string) => {
+  const clean = reference.trim();
+  if (!clean || clean.length > 200) throw new Error("The reference must be 1 to 200 characters");
+  return clean;
+};
 
 /** The report that a kept reference is about. */
 const reportOf = (kept: QuarantineReference | undefined): Report | undefined =>
@@ -1423,7 +1446,7 @@ export class Quarantine {
     if (record.incomplete)
       return `${record.incomplete}: find the match by this id in the alerts and report it by hand`;
     if (record.nca?.sending_since)
-      return `a report of it was being sent at ${record.nca.sending_since.slice(0, 16).replace("T", " ")} UTC, and how that ended is not known: it may have reached the NCA. ${CHECK_PORTAL}`;
+      return `a report of it was being sent at ${record.nca.sending_since.slice(0, 16).replace("T", " ")} UTC, and how that ended is not known: it may have reached the NCA. ${checkPortal(record)}`;
     if (record.unreadable)
       return `its record cannot be read (${record.unreadable}): it may have been reported already`;
     const until = record.relevant_data_until;
@@ -1436,7 +1459,7 @@ export class Quarantine {
       return `sent to the NCA with ${record.included_in.reference} as other relevant information (same uploader)`;
     if (record.nca?.paused) return `paused: ${record.nca.paused.reason}`;
     if (record.nca?.error?.uncertain)
-      return `the last attempt may have reached the NCA (${record.nca.error.message}). ${CHECK_PORTAL}`;
+      return `the last attempt may have reached the NCA (${record.nca.error.message}). ${checkPortal(record)}`;
     if (record.nca?.error?.local) return `not sent: ${record.nca.error.message}`;
     if (record.nca?.error?.permanent) return `the NCA refused it: ${record.nca.error.message}`;
     if (record.intake && !record.intake.auto_report) return "recorded for a decision by hand";
@@ -1779,12 +1802,18 @@ export class Quarantine {
    * this process end, or the store fail, before the result is written, the
    * next round knows that the NCA may have it.
    */
-  private startSending(id: string, at: string, included: QuarantineRecord[]) {
+  private startSending(
+    id: string,
+    at: string,
+    included: QuarantineRecord[],
+    supplement?: NonNullable<QuarantineRecord["nca"]>["sending_supplement"],
+  ) {
     return this.editNca(id, (nca) => {
       this.refuseWhileSending(nca.sending_since);
       return {
         ...nca,
         sending_included: included.length ? included.map((o) => o.id) : undefined,
+        sending_supplement: supplement,
         attempts: (nca.attempts ?? 0) + 1,
         last_attempt_at: at,
         sending_since: at,
@@ -1800,22 +1829,25 @@ export class Quarantine {
     const kind = ncaFailureKind(error);
     const message = (error as Error)?.message?.slice(0, 500) ?? String(error);
     try {
-      await this.editNca(id, (nca) => ({
-        ...nca,
-        attempts: (nca.attempts ?? 0) + (nca.last_attempt_at === at ? 0 : 1),
-        last_attempt_at: at,
-        // Only its own mark: another process may be sending the item.
-        sending_since: nca.sending_since === at ? undefined : nca.sending_since,
-        sending_included:
-          kind === "uncertain" || nca.sending_since !== at ? nca.sending_included : undefined,
-        error: {
-          message,
-          permanent: kind !== "retry",
-          ...(kind === "uncertain" ? { uncertain: true } : {}),
-          ...((error as Error)?.name === "NcaLocalError" ? { local: true } : {}),
-          at,
-        },
-      }));
+      await this.editNca(id, (nca) => {
+        const isOpen = kind === "uncertain" || nca.sending_since !== at;
+        return {
+          ...nca,
+          attempts: (nca.attempts ?? 0) + (nca.last_attempt_at === at ? 0 : 1),
+          last_attempt_at: at,
+          // Only its own mark: another process may be sending the item.
+          sending_since: nca.sending_since === at ? undefined : nca.sending_since,
+          sending_included: isOpen ? nca.sending_included : undefined,
+          sending_supplement: isOpen ? nca.sending_supplement : undefined,
+          error: {
+            message,
+            permanent: kind !== "retry",
+            ...(kind === "uncertain" ? { uncertain: true } : {}),
+            ...((error as Error)?.name === "NcaLocalError" ? { local: true } : {}),
+            at,
+          },
+        };
+      });
       await this.logDone({ actor, action: "submit_nca_failed", id, detail: message.slice(0, 200) });
       return true;
     } catch (storeError) {
@@ -1860,7 +1892,7 @@ export class Quarantine {
     this.refuseWhileSending(record.nca?.sending_since);
     if (!actor.startsWith("system:")) return;
     if (record.nca?.error?.uncertain)
-      throw new Error(`The last report may have reached the NCA (${record.nca.error.message}). ${CHECK_PORTAL}`);
+      throw new Error(`The last report may have reached the NCA (${record.nca.error.message}). ${checkPortal(record)}`);
     if (!record.nca?.sending_since) return;
     await this.noteUnknownResult(record.id, actor);
     throw new Error(`A report was being sent at ${record.nca.sending_since}, and how that ended is not known. It may have reached the NCA`);
@@ -1957,7 +1989,8 @@ export class Quarantine {
    * A supplementary report (SI 2026/268 reg. 6(5)): the same report again
    * with the file, naming the earlier reference, for a report sent without
    * the file or whose media the NCA did not receive. Keeps the item a year
-   * from this report, and the new reference with the old.
+   * from this report, and the new reference with the old. Not while the
+   * earlier reference is unknown: a person records it first.
    */
   async submitSupplementary(
     id: string,
@@ -1969,6 +2002,8 @@ export class Quarantine {
     const record = await this.readRecord(id);
     const report = record.report;
     if (!report) throw new Error("Not reported yet: send the report first");
+    if (report.reference === UNKNOWN_REFERENCE)
+      throw new Error("The reference of its first report is not known here, and a supplementary report must name it. Record that reference first");
     await this.refuseUnknownResult(record, actor);
     const others = this.relatedMatches(record, await this.allRecords()) as QuarantineRecord[];
     const at = this.now().toISOString();
@@ -2008,7 +2043,7 @@ export class Quarantine {
       }));
       if (!built.files.some((f) => f.name !== "quark-report.json"))
         throw new NcaLocalError("there is no stored file to send");
-      await beforeSending(() => this.startSending(id, at, built.included));
+      await beforeSending(() => this.startSending(id, at, built.included, { reason: why, has_file: resend }));
       result = await submitReferral(config, built.payload, built.files);
     } catch (error) {
       await this.noteFailure(id, actor, error, at);
@@ -2016,44 +2051,120 @@ export class Quarantine {
     }
     const reference = result.referralFriendlyID;
     const fresh = await this.recordSent({ id, reference, actor, at }, async () => {
-      const fresh = await this.readRecord(id);
-      fresh.nca = { ...fresh.nca, error: undefined, sending_since: undefined, sending_included: undefined };
-      fresh.supplementary = [
-        ...(fresh.supplementary ?? []),
+      const fresh = await this.keepSupplementary(
+        await this.readRecord(id),
         {
-          reference: result.referralFriendlyID,
+          reference,
           reported_at: at,
           reason: why,
           referral_id: result.referralID,
           ...(built.included.length ? { included: built.included.map((o) => o.id) } : {}),
         },
-      ];
-      if (fresh.report && !withoutFile) {
-        delete fresh.report.media_missing;
-        delete fresh.report.file_not_sent;
-      }
-      fresh.expires_at = later(fresh.expires_at, addDays(at, RETENTION_DAYS));
-      await this.writeRecord(fresh);
-      const kept = await this.keptReference(id);
-      if (kept) {
-        kept.supplementary = [...(kept.supplementary ?? []), result.referralFriendlyID];
-        kept.expires_at = later(kept.expires_at, addDays(at, REFERENCE_RETENTION_DAYS));
-        await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
-      }
-      await this.putSealed(
-        `items/${id}/submitted-${fresh.supplementary.length}`,
-        Buffer.from(JSON.stringify({
-          reference: result.referralFriendlyID,
-          reported_at: at,
-          supplements: report.reference,
-          report: { via: "api", payload: built.payload, fields: built.fields, files: built.files.map((f) => ({ name: f.name, type: f.type, bytes: f.bytes.length })) },
-        })),
+        {
+          isFileSent: !withoutFile,
+          submitted: { via: "api", payload: built.payload, fields: built.fields, files: built.files.map((f) => ({ name: f.name, type: f.type, bytes: f.bytes.length })) },
+        },
       );
       await this.logDone({ actor, action: "submit_nca_supplementary", id, detail: `${result.referralFriendlyID} supplements ${report.reference}` });
       return fresh;
     });
     await this.markIncluded(built.included, id, reference, at, actor);
     return { record: fresh, result };
+  }
+
+  /**
+   * Adds a supplementary report to an item: its reference is kept five years
+   * with that of the first report, which stays as it is. The record comes
+   * first, as it is what keeps the report from being sent again. One that a
+   * person recorded while it was being sent is the same report, and gets what
+   * the sender knows of it.
+   */
+  private async keepSupplementary(
+    record: QuarantineRecord,
+    entry: Supplementary,
+    { isFileSent, submitted }: { isFileSent: boolean; submitted: unknown },
+  ): Promise<QuarantineRecord> {
+    const { id, supplementary = [] } = record;
+    const { reference, reported_at } = entry;
+    const known = supplementary.find((s) => s.reference === reference);
+    const full = { ...known, ...entry, included: entry.included ?? known?.included };
+    const entries = known ? supplementary.map((s) => (s === known ? full : s)) : [...supplementary, full];
+    record.supplementary = entries;
+    record.nca = { ...record.nca, ...NOTHING_OPEN };
+    if (record.report && isFileSent) {
+      delete record.report.media_missing;
+      delete record.report.file_not_sent;
+    }
+    record.expires_at = later(record.expires_at, addDays(reported_at, RETENTION_DAYS));
+    await this.writeRecord(record);
+    const kept = await this.keptReference(id);
+    if (kept) {
+      kept.supplementary = [...new Set([...(kept.supplementary ?? []), reference])];
+      kept.expires_at = later(kept.expires_at, addDays(reported_at, REFERENCE_RETENTION_DAYS));
+      await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
+    }
+    const name = `items/${id}/submitted-${entries.indexOf(full) + 1}`;
+    // Of one whose reference was written and the rest was not, only the rest.
+    if (known !== entry || !(await this.listNames(name)).includes(name))
+      await this.putSealed(
+        name,
+        Buffer.from(JSON.stringify({ reference, reported_at, supplements: record.report?.reference, report: submitted })),
+      );
+    return record;
+  }
+
+  /**
+   * The reference of a further report, for an item that has one: a person
+   * found it on the portal, or made it there. It never takes the place of the
+   * first.
+   */
+  private async recordFurther(
+    record: QuarantineRecord,
+    first: Report,
+    report: Report,
+    { isFileSent, submitted }: { isFileSent?: boolean; submitted?: unknown },
+    actor: string,
+  ): Promise<QuarantineRecord> {
+    const { id, nca } = record;
+    const { reference, reported_at, via_api } = report;
+    const sending = nca?.sending_supplement;
+    const known = record.supplementary?.find((s) => s.reference === reference);
+    if (via_api && first.reference === reference) {
+      // A person recorded it while it was being sent: the same report.
+      record.report = { ...first, ...report, included: first.included ?? nca?.sending_included };
+      record.nca = { ...nca, ...NOTHING_OPEN };
+      await this.writeRecord(record);
+      await this.putSubmitted(id, record.report, submitted);
+      await this.logDone({ actor, action: "record_report", id, detail: reference });
+      return record;
+    }
+    if (known || first.reference === reference) {
+      // Only what could not be written after it is still to do.
+      if (sending || !nca?.error?.uncertain)
+        throw new Error(`${reference} is recorded for it already. A supplementary report has a reference of its own`);
+      if (!known) {
+        record.nca = { ...nca, ...NOTHING_OPEN };
+        await this.writeRecord(record);
+        await this.logDone({ actor, action: "record_report", id, detail: reference });
+        return record;
+      }
+    }
+    const kept = await this.keepSupplementary(
+      record,
+      known ?? {
+        reference,
+        reported_at,
+        reason: sending?.reason ?? (via_api ? `sent while ${first.reference} was recorded` : "recorded by hand"),
+        ...(via_api ? { referral_id: via_api.referral_id } : { recorded_by: actor }),
+        ...(nca?.sending_included ? { included: nca.sending_included } : {}),
+      },
+      {
+        isFileSent: isFileSent ?? sending?.has_file ?? false,
+        submitted: submitted ?? (await this.fieldsFor(await this.readItem(id))),
+      },
+    );
+    await this.logDone({ actor, action: "record_report", id, detail: `${reference} supplements ${first.reference}` });
+    return kept;
   }
 
   /**
@@ -2095,9 +2206,74 @@ export class Quarantine {
     return withReport(record, report);
   }
 
+  private putSubmitted(id: string, { reference, reported_at }: Report, report: unknown) {
+    return this.putSealed(`items/${id}/submitted`, Buffer.from(JSON.stringify({ reference, reported_at, report })));
+  }
+
+  /**
+   * Corrects a reference that a person mistyped, everywhere it is kept. The
+   * old one stays in the access log, which is written first. One that the
+   * NCA's own answer gave is not mistyped, and an unknown one is recorded with
+   * `recordReport`.
+   */
+  async correctReference(
+    id: string,
+    { from, to }: { from: string; to: string },
+    actor: string,
+  ): Promise<QuarantineRecord> {
+    if (actor.startsWith("system:")) throw new Error("Only a person corrects a reference");
+    const reference = cleanReferenceOf(to);
+    let record: QuarantineRecord;
+    try {
+      record = await this.readRecord(id);
+    } catch (error) {
+      if (!(error instanceof QuarantineUnreadable)) throw error;
+      record = await this.unreadableRecord(id, error.message);
+    }
+    const all = [...(record.report ? [record.report] : []), ...(record.supplementary ?? [])];
+    const wrong = all.find((r) => r.reference === from);
+    if (!wrong || from === UNKNOWN_REFERENCE) throw new Error(`${from} is not a reference that is recorded for it`);
+    const isByHand = wrong.recorded_by?.startsWith("admin:") && !("via_api" in wrong || "referral_id" in wrong);
+    if (!isByHand) throw new Error(`The reference ${from} was not recorded by hand, so it is not corrected by hand`);
+    if (all.some((r) => r.reference === reference)) throw new Error(`The reference ${reference} is recorded for it already`);
+    await this.logAccess({ actor, action: "correct_reference", id, detail: `${from} -> ${reference}` });
+
+    // The record is last: while it has the old one, the same correction can be
+    // made again after a write that failed.
+    const corrected = (value: string | undefined) => (value === from ? reference : value);
+    const kept = await this.keptReference(id);
+    if (kept) {
+      kept.reference = corrected(kept.reference)!;
+      if (kept.supplementary) kept.supplementary = kept.supplementary.map((r) => corrected(r)!);
+      await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
+    }
+    for (const name of await this.listNames(`items/${id}/submitted`)) {
+      const found = await this.openable(id, name, () => this.getJson<{ reference: string; supplements?: string }>(name));
+      if (!found?.value) continue;
+      const { value } = found;
+      const now = { ...value, reference: corrected(value.reference), supplements: corrected(value.supplements) };
+      await this.putSealed(name, Buffer.from(JSON.stringify(now)));
+    }
+    for (const other of wrong.included ?? []) {
+      const sent = await this.readRecord(other).catch((error: Error) => {
+        if (error instanceof QuarantineUnreadable || error instanceof QuarantineNotFound) return undefined;
+        throw error;
+      });
+      if (sent?.included_in?.item !== id || sent.included_in.reference !== from) continue;
+      sent.included_in.reference = reference;
+      await this.writeRecord(sent);
+    }
+    wrong.reference = reference;
+    if (record.unreadable)
+      await this.putSealed(`items/${id}/by-hand`, Buffer.from(JSON.stringify({ report: wrong as Report } satisfies ByHand)));
+    else await this.writeRecord(record);
+    return record;
+  }
+
   /**
    * Record the NCA's reference for a submitted report. The item is then kept
-   * at least a year from the report date, and the reference five years.
+   * at least a year from the report date, and the reference five years. For an
+   * item that has a report, this is a supplementary one: the first stays.
    */
   async recordReport(
     id: string,
@@ -2107,6 +2283,7 @@ export class Quarantine {
       submitted,
       viaApi,
       fileNotSent,
+      isFileSent,
     }: {
       reference: string;
       reportedAt: string;
@@ -2115,12 +2292,15 @@ export class Quarantine {
       viaApi?: { referral_id: string; report_id?: number };
       /** Why it was sent without the file, if so. */
       fileNotSent?: string;
+      /**
+       * For a supplementary report: whether the file went with it that the
+       * first one lacked. When not given, what its sending says, or no.
+       */
+      isFileSent?: boolean;
     },
     actor: string,
   ): Promise<QuarantineRecord> {
-    const cleanReference = reference.trim();
-    if (!cleanReference || cleanReference.length > 200)
-      throw new Error("The reference must be 1 to 200 characters");
+    const cleanReference = cleanReferenceOf(reference);
     const reported = new Date(reportedAt);
     if (Number.isNaN(reported.getTime()) || reported > this.now())
       throw new Error("The report date must be a date that has passed");
@@ -2140,10 +2320,17 @@ export class Quarantine {
       if (!(error instanceof QuarantineUnreadable) || actor.startsWith("system:")) throw error;
       return this.recordBeside(await this.unreadableRecord(id, error.message), report, actor);
     }
+    const first = record.report;
+    if (first && first.reference !== UNKNOWN_REFERENCE)
+      return this.recordFurther(record, first, report, { isFileSent, submitted }, actor);
     const included = record.nca?.sending_included;
-    record.report = included ? { ...report, included } : report;
-    if (record.nca)
-      record.nca = { ...record.nca, error: undefined, sending_since: undefined, sending_included: undefined };
+    record.report = {
+      ...report,
+      ...(included ? { included } : {}),
+      // Said of the report while its reference was not known: still owed.
+      ...(first?.media_missing ? { media_missing: first.media_missing } : {}),
+    };
+    if (record.nca) record.nca = { ...record.nca, ...NOTHING_OPEN };
     record.expires_at = later(
       record.expires_at,
       addDays(reportedIso, RETENTION_DAYS),
@@ -2162,16 +2349,7 @@ export class Quarantine {
     kept.hold = record.hold;
     const asSubmitted =
       submitted ?? (await this.fieldsFor(await this.readItem(id)));
-    await this.putSealed(
-      `items/${id}/submitted`,
-      Buffer.from(
-        JSON.stringify({
-          reference: cleanReference,
-          reported_at: reportedIso,
-          report: asSubmitted,
-        }),
-      ),
-    );
+    await this.putSubmitted(id, report, asSubmitted);
     await this.putSealed(`references/${id}`, Buffer.from(JSON.stringify(kept)));
     await this.writeRecord(record);
     await this.logDone({

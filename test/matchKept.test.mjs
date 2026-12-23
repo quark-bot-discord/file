@@ -38,6 +38,8 @@ let objects, puts, beforePut, served;
 let alerts, hookAnswer, hookPauses, onAlert;
 let lines, counted, stopCounting;
 let known, away;
+let cdnAsked = 0;
+let refusesDeletes = false;
 /** Whether the store stops in the middle of this read. */
 let stalls;
 
@@ -55,6 +57,7 @@ const bodyOf = async (req) => {
 
 before(async () => {
   cdn = http.createServer((req, res) => {
+    cdnAsked++;
     res.writeHead(200, {
       "content-type": "image/png",
       "content-length": served.length,
@@ -76,6 +79,7 @@ before(async () => {
       }
       res.writeHead(200, {
         ...object.metadata,
+        etag: `"${object.etag}"`,
         "content-length": object.body.length,
       });
       if (req.method === "GET" && stalls(name))
@@ -83,8 +87,9 @@ before(async () => {
       return res.end(req.method === "GET" ? object.body : "");
     }
     if (req.method === "DELETE") {
-      objects.delete(name);
-      res.writeHead(204);
+      const isRefused = refusesDeletes;
+      if (!isRefused) objects.delete(name);
+      res.writeHead(isRefused ? 403 : 204);
       return res.end();
     }
     const metadata = Object.fromEntries(
@@ -96,8 +101,9 @@ before(async () => {
       return res.end("<Error><Code>SlowDown</Code></Error>");
     }
     puts.push(name);
-    objects.set(name, { body, metadata });
-    res.writeHead(200, { etag: '"e"' });
+    const etag = createHash("md5").update(body).digest("hex");
+    objects.set(name, { body, metadata, etag });
+    res.writeHead(200, { etag: `"${etag}"` });
     res.end();
   });
   hook = http.createServer(async (req, res) => {
@@ -129,6 +135,7 @@ beforeEach(() => {
   objects = new Map();
   puts = [];
   beforePut = () => false;
+  refusesDeletes = false;
   stalls = () => false;
   served = PICTURE;
   alerts = [];
@@ -1106,6 +1113,651 @@ it("without credentials an image of an asset is not stored at all, because it is
   objects.clear();
   await copy(files, asset);
   assert.equal(objects.size, 1, "other files are as before");
+});
+
+/** The hash service. `mode`: a status to answer with, "hang", or null for an answer. */
+async function hashService(t, { timeoutMs = 2000 } = {}) {
+  const service = { mode: null, asked: 0, onAsked: () => {} };
+  const open = new Set();
+  const server = http.createServer(async (req, res) => {
+    const { hashes } = JSON.parse(await bodyOf(req));
+    service.asked++;
+    service.onAsked();
+    if (service.mode === "hang") return open.add(res);
+    if (service.mode) return res.writeHead(service.mode).end("{}");
+    return res.end(
+      JSON.stringify({
+        scanned_hashes: Object.fromEntries(
+          hashes.map((hash) => [hash, { classification: "no-known-match" }]),
+        ),
+      }),
+    );
+  });
+  const baseUrl = await listen(server);
+  const stop = () => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  };
+  t.after(stop);
+  /** A FileStorage like each of a host's: with a scanner of its own. */
+  const files = (options) =>
+    process_({
+      matcher: new ArachnidShieldMatcher({
+        username: "u",
+        password: "p",
+        baseUrl,
+        timeoutMs,
+      }),
+      ...options,
+    });
+  return Object.assign(service, {
+    files,
+    stop,
+    start: () =>
+      new Promise((resolve) =>
+        server.listen(Number(new URL(baseUrl).port), "127.0.0.1", resolve),
+      ),
+    failAll: () => {
+      service.mode = null;
+      for (const res of open) res.writeHead(503).end("{}");
+      open.clear();
+    },
+  });
+}
+const asset = { key: "mavatar" };
+const uncheckedAsset = (reason) =>
+  seen("unchecked", { stage: "store", outcome: "withheld", reason });
+
+for (const mode of [401, 403, 429, 500, 503, "hang", "refused"])
+  it(`an image of an asset is not stored when the service fails (${mode}), nobody waits for that twice, and it recovers`, async (t) => {
+    const service = await hashService(t, mode === "hang" && { timeoutMs: 100 });
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    if (mode === "refused") await service.stop();
+    else service.mode = mode;
+    const files = service.files();
+    await assert.rejects(copy(files, asset), (error) => {
+      assert.equal(error.stage, "store");
+      return withheld("unchecked")(error);
+    });
+    assert.equal(objects.size, 0);
+    assert.equal(uncheckedAsset("matcher_unavailable"), 1);
+    assert.ok(lines.some((line) => line.includes("WITHHELD UNCHECKED")));
+
+    // The pause holds for the other buckets of the process, too.
+    const { asked } = service;
+    const loads = cdnAsked;
+    for (const other of [files, service.files()])
+      await assert.rejects(copy(other, asset), withheld("unchecked"));
+    assert.deepEqual([service.asked, cdnAsked], [asked, loads]);
+    assert.equal(uncheckedAsset("matcher_unavailable"), 3);
+
+    // An attachment is checked again when it is read: it goes on as before.
+    await copy(files);
+    const [attachment] = objects.values();
+    assert.equal(attachment.metadata["x-amz-meta-scan"], undefined);
+    if (mode !== "refused") assert.equal(service.asked, asked + 1);
+    objects.clear();
+
+    if (mode === "refused") await service.start();
+    service.mode = null;
+    mock.timers.tick(60_000);
+    await copy(files, asset);
+    const [stored] = objects.values();
+    assert.equal(stored.metadata["x-amz-meta-scan"], "clear");
+    await copy(service.files(), asset);
+  });
+
+it("an image of an asset is not stored whatever the reason that it was not checked, unless the fail mode is open", async () => {
+  const undecodable = async () => {
+    throw new Error("not a picture");
+  };
+  for (const [reason, options] of [
+    ["undecodable", { frameHasher: undecodable }],
+    ["too_large", { maxBytes: 100 }],
+    ["busy", { concurrency: 0, maxWaiting: 0 }],
+  ]) {
+    await assert.rejects(
+      copy(process_(options), asset),
+      withheld("unchecked"),
+      reason,
+    );
+    assert.equal(objects.size, 0);
+    assert.equal(uncheckedAsset(reason), 1);
+    await copy(process_({ ...options, failClosed: false }), asset);
+    assert.equal(objects.size, 1);
+    objects.clear();
+  }
+});
+
+it("after the pause one image asks the service, and the others do not wait for it", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const files = service.files({ concurrency: 10 });
+  service.mode = 503;
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  mock.timers.tick(10_000);
+  service.mode = "hang";
+  const isAsked = new Promise((resolve) => (service.onAsked = resolve));
+  const probe = copy(files, asset);
+  probe.catch(() => {});
+  await isAsked;
+  for (const other of [files, files, service.files()])
+    await assert.rejects(copy(other, asset), withheld("unchecked"));
+  assert.equal(service.asked, 2);
+  service.failAll();
+  await assert.rejects(probe, withheld("unchecked"));
+
+  // It failed again, so the pause is twice as long.
+  mock.timers.tick(19_999);
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  assert.equal(service.asked, 2);
+  mock.timers.tick(1);
+  await copy(files, asset);
+  assert.equal(service.asked, 3);
+});
+
+it("images of assets that wait for their turn when the service fails do not ask it again", async (t) => {
+  const service = await hashService(t);
+  const files = service.files({ concurrency: 1 });
+  service.mode = 503;
+  const results = await Promise.allSettled(
+    Array.from({ length: 5 }, () => copy(files, asset)),
+  );
+  for (const { reason } of results) assert.ok(withheld("unchecked")(reason));
+  assert.equal(service.asked, 1);
+});
+
+it("the pause grows to one minute and no further, and a picture that never asks does not keep it", async () => {
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const fetches = mock.method(globalThis, "fetch", async () => {
+    throw new Error("nobody there");
+  });
+  const matcher = new ArachnidShieldMatcher({
+    username: "u",
+    password: "p",
+    baseUrl: "https://pause.test/",
+    batchWindowMs: 0,
+  });
+  assert.ok(matcher.mayAsk());
+  for (const seconds of [10, 20, 40, 60, 60]) {
+    await assert.rejects(matcher.lookup(Buffer.alloc(32)), /nobody there/);
+    mock.timers.tick(seconds * 1000 - 1);
+    assert.deepEqual([matcher.isPaused, matcher.mayAsk()], [true, false]);
+    mock.timers.tick(1);
+    assert.deepEqual([matcher.isPaused, matcher.mayAsk()], [false, true]);
+    assert.equal(matcher.mayAsk(), false, "one asks");
+  }
+  mock.timers.tick(10_000);
+  assert.ok(matcher.mayAsk(), "it did not ask: the next one does");
+  fetches.mock.mockImplementation(async () =>
+    Response.json({ scanned_hashes: {} }),
+  );
+  // Answered, though not for this hash.
+  await assert.rejects(matcher.lookup(Buffer.alloc(32)), /no result/);
+  assert.ok(matcher.mayAsk() && matcher.mayAsk());
+});
+
+/** The notes that all processes of a host share. */
+function sharedNotes() {
+  const kept = new Map();
+  const notes = { kept, isAway: false, beforeSet: async () => {} };
+  notes.get = async (key) => {
+    if (notes.isAway) throw new Error("the notes are away");
+    return kept.get(key) ?? null;
+  };
+  notes.set = async (key, note) => {
+    await notes.beforeSet(key, note);
+    if (notes.isAway) throw new Error("the notes are away");
+    kept.set(key, note);
+  };
+  return notes;
+}
+const notesOf = ({ kept }) => [...kept.values()];
+/** One process of the host. */
+function pod(checkNotes, options) {
+  const files = process_(options);
+  files.checkNotes = checkNotes;
+  return files;
+}
+const mayHandOut = (files, { key } = asset) =>
+  files.mayHandOut(GUILD, CHANNEL, FILE, served.length, false, key);
+const uploadMark = () =>
+  [...objects.values()].map(({ metadata }) => metadata["x-amz-meta-scan"])[0];
+/** An asset from the time before the check: nothing says that it was made. */
+const storeUnchecked = async (file = PICTURE) => {
+  served = file;
+  await copy(process_(null), asset);
+  assert.equal(uploadMark(), undefined);
+};
+/** Counts the files that are hashed. */
+function hashing(options) {
+  const seenFiles = [];
+  const { frameHasher } = scannerWith(options);
+  return {
+    seenFiles,
+    frameHasher: async (file, max) => {
+      seenFiles.push(file.length);
+      return frameHasher(file, max);
+    },
+  };
+}
+const HOUR = 60 * 60 * 1000;
+
+it("a stored asset is checked at its next use, once for all who ask, and other processes know the result", async () => {
+  await storeUnchecked();
+  const [before] = objects.values();
+  const notes = sharedNotes();
+  const { seenFiles, frameHasher } = hashing();
+  const files = pod(notes, { frameHasher });
+  assert.deepEqual(await Promise.all([1, 2, 3].map(() => mayHandOut(files))), [
+    true,
+    true,
+    true,
+  ]);
+  await files.settled();
+  const [name] = objects.keys();
+  assert.deepEqual([...notes.kept], [[`${name}:${before.etag}`, "clear"]]);
+  assert.equal([...objects.values()][0], before, "the object is not touched");
+  assert.equal(await mayHandOut(files), true);
+  assert.equal(await mayHandOut(pod(notes, { frameHasher })), true);
+  assert.equal(seenFiles.length, 1);
+  assert.equal(await mayHandOut(files, { key: "gicon" }), false, "not stored");
+
+  // Other bytes under the same name are not what was checked.
+  await storeUnchecked(image());
+  assert.equal(await mayHandOut(files), true);
+  assert.equal(seenFiles.length, 2);
+});
+
+it("without a place for notes an asset without a mark is checked at each use, and one with a mark is not", async () => {
+  await storeUnchecked();
+  const { seenFiles, frameHasher } = hashing();
+  const files = process_({ frameHasher });
+  for (let use = 0; use < 2; use++) assert.equal(await mayHandOut(files), true);
+  assert.equal(seenFiles.length, 2);
+  await copy(files, asset);
+  assert.equal(uploadMark(), "clear");
+  assert.equal(await mayHandOut(files), true);
+  assert.equal(seenFiles.length, 3);
+});
+
+for (const [mark, file, quality] of [
+  ["featureless", PICTURE, 0],
+  ["not_image", randomBytes(5000), 100],
+])
+  it(`an asset with nothing to compare (${mark}) is marked as such, when stored or at its next use`, async () => {
+    const { seenFiles, frameHasher } = hashing({
+      frameHasher: async (image) => ({
+        frames: [{ hash: hashOf(image), quality, frame: 0 }],
+        total: 1,
+      }),
+    });
+    const notes = sharedNotes();
+    const files = pod(notes, { frameHasher });
+    await storeUnchecked(file);
+    assert.equal(await mayHandOut(files), true);
+    await files.settled();
+    assert.deepEqual(notesOf(notes), [mark]);
+    const checks = seenFiles.length;
+    assert.equal(await mayHandOut(files), true);
+    assert.equal(seenFiles.length, checks);
+
+    objects.clear();
+    await copy(files, asset);
+    assert.equal(uploadMark(), mark);
+    objects.clear();
+    await copy(files);
+    assert.equal(uploadMark(), undefined, "an attachment is as before");
+    assert.deepEqual(await read(files), file);
+  });
+
+it("a match at the next use of a stored asset is withheld, reported once and taken from the store", async () => {
+  await storeUnchecked();
+  learn();
+  const bucket = quarantineBucket();
+  const files = pod(sharedNotes(), { quarantine: bucket.quarantine });
+  const all = await Promise.allSettled([1, 2].map(() => mayHandOut(files)));
+  for (const { reason } of all) assert.ok(withheld()(reason));
+  await files.settled();
+  assert.equal(alerts.length, 1);
+  assert.equal(bucket.items().length, 1);
+  assert.equal(seen("matches", { stage: "reupload", source: "assets" }), 1);
+  const { detection } = await bucket.quarantine.get(bucket.items()[0], USER);
+  assert.deepEqual([detection.source, detection.user_id], ["assets", CHANNEL]);
+  assert.equal(objects.size, 0);
+  assert.equal(await mayHandOut(files), false);
+});
+
+it("while the quarantine is down no process hands out an asset that matched, though it passed at its upload", async () => {
+  const notes = sharedNotes();
+  await copy(pod(notes), asset);
+  assert.equal(uploadMark(), "clear");
+  learn();
+  const bucket = quarantineBucket();
+  bucket.refuse = () => true;
+  const { quarantine } = bucket;
+  // Found when the same picture is stored again.
+  const finder = pod(notes, { quarantine });
+  await assert.rejects(copy(finder, asset), withheld());
+  assert.equal(objects.size, 1, "the only evidence stays");
+  const { seenFiles, frameHasher } = hashing();
+  const others = [finder, pod(notes, { quarantine, frameHasher })];
+  for (const files of others)
+    await assert.rejects(mayHandOut(files), withheld());
+  await assert.rejects(mayHandOut(pod(notes, null)), withheld());
+  assert.equal(seenFiles.length, 0, "the note is enough");
+  assert.equal(seen("matches"), 1);
+
+  bucket.refuse = () => false;
+  assert.equal(await finder.settled(), 0);
+  assert.equal(objects.size, 0);
+  assert.equal(bucket.items().length, 1);
+});
+
+it("a match found while the notes are away is noted when they are back, for the processes that did not see it", async () => {
+  const notes = sharedNotes();
+  await copy(pod(notes), asset);
+  learn();
+  const bucket = quarantineBucket();
+  bucket.refuse = () => true;
+  const { quarantine } = bucket;
+  const finder = pod(notes, { quarantine });
+  notes.isAway = true;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  await assert.rejects(copy(finder, asset), withheld());
+  await assert.rejects(mayHandOut(finder), withheld());
+  notes.isAway = false;
+  const noted = new Promise((resolve) => {
+    notes.set = async (key, note) => resolve(notes.kept.set(key, note));
+  });
+  mock.timers.tick(60_000);
+  await noted;
+  mock.timers.reset();
+  await assert.rejects(mayHandOut(pod(notes, { quarantine })), withheld());
+  assert.equal(seen("matches"), 1);
+});
+
+it("that an asset matched is noted before it is reported, and notes that do not answer hold the report up for 2 seconds at most", async () => {
+  await storeUnchecked();
+  learn();
+  const notes = sharedNotes();
+  const order = [];
+  let release;
+  notes.beforeSet = async (_key, note) => {
+    order.push(note.split(":").slice(0, 2).join(":"));
+    if (order.length === 1) await new Promise((resolve) => (release = resolve));
+  };
+  const files = pod(notes, { onDetection: () => order.push("reported") });
+  const asked = mayHandOut(files);
+  asked.catch(() => {});
+  while (!release) await new Promise(setImmediate);
+  assert.deepEqual(order, ["withheld:csam"]);
+  release();
+  await assert.rejects(asked, withheld());
+  await files.settled();
+  assert.deepEqual(order, ["withheld:csam", "reported"]);
+
+  objects.clear();
+  await storeUnchecked(image());
+  learn(served);
+  order.length = 0;
+  notes.beforeSet = () => new Promise(() => {});
+  const late = pod(notes, { onDetection: () => order.push("reported") });
+  await assert.rejects(mayHandOut(late), withheld());
+  await assert.rejects(mayHandOut(late), withheld());
+  await late.settled(0);
+  assert.deepEqual(order, ["reported"]);
+});
+
+it("an asset that is still there half a day after it matched is looked at and reported once more, and stays withheld", async () => {
+  await storeUnchecked();
+  const notes = sharedNotes();
+  const [[name, { etag }]] = objects;
+  const at = (ms) => notes.kept.set(`${name}:${etag}`, `withheld:csam:${ms}`);
+  const bucket = quarantineBucket();
+  const { quarantine } = bucket;
+  at(Date.now() - 11 * HOUR);
+  await assert.rejects(mayHandOut(pod(notes, { quarantine })), withheld());
+  assert.equal(alerts.length, 0);
+
+  at(Date.now() - 13 * HOUR);
+  const clear = pod(notes, { quarantine });
+  await assert.rejects(mayHandOut(clear), withheld(), "clear today");
+  await clear.settled();
+  assert.match(notesOf(notes)[0], /^withheld:/);
+  learn();
+  const files = pod(notes, { quarantine });
+  await assert.rejects(mayHandOut(files), withheld());
+  await files.settled();
+  assert.equal(alerts.length, 1);
+  assert.equal(bucket.items().length, 1);
+});
+
+it("of an asset that the quarantine has, only the delete is repeated, however late and by whatever process", async () => {
+  await storeUnchecked();
+  learn();
+  const notes = sharedNotes();
+  const bucket = quarantineBucket();
+  const { quarantine } = bucket;
+  refusesDeletes = true;
+  const finder = pod(notes, { quarantine });
+  await assert.rejects(mayHandOut(finder), withheld());
+  await finder.settled();
+  assert.equal(bucket.items().length, 1);
+  assert.equal(objects.size, 1, "the store refused the delete");
+  const [[key, note]] = notes.kept;
+  assert.match(note, /^withheld:csam:\d+:kept$/);
+
+  notes.kept.set(key, `withheld:csam:${Date.now() - 13 * HOUR}:kept`);
+  const { seenFiles, frameHasher } = hashing();
+  const later = pod(notes, { quarantine, frameHasher });
+  await assert.rejects(mayHandOut(later), withheld());
+  await later.settled();
+  assert.equal(objects.size, 1);
+  assert.ok(lines.some((line) => line.includes("could not be deleted")));
+  refusesDeletes = false;
+  const last = pod(notes, { quarantine, frameHasher });
+  await assert.rejects(mayHandOut(last), withheld());
+  await last.settled();
+  assert.equal(objects.size, 0);
+  assert.equal(await mayHandOut(last), false);
+  assert.deepEqual(
+    [seenFiles.length, alerts.length, bucket.items().length],
+    [0, 1, 1],
+  );
+});
+
+it("while the notes are away a stored asset is checked at each use, and nothing is handed out without a verdict", async () => {
+  const notes = sharedNotes();
+  await copy(pod(notes), asset);
+  const { seenFiles, frameHasher } = hashing();
+  const files = pod(notes, { frameHasher });
+  assert.equal(await mayHandOut(files), true);
+  assert.equal(seenFiles.length, 0, "it has the mark of its upload");
+  notes.isAway = true;
+  for (let use = 0; use < 2; use++) assert.equal(await mayHandOut(files), true);
+  await files.settled();
+  assert.equal(seenFiles.length, 2);
+  assert.ok(seen("notes", { result: "failed" }) >= 2);
+  assert.equal(
+    lines.filter((line) => line.includes("a note of the checks")).length,
+    1,
+  );
+  away = true;
+  const other = pod(notes);
+  await assert.rejects(mayHandOut(other), withheld("unchecked"));
+  notes.isAway = false;
+  assert.equal(await mayHandOut(other), true);
+});
+
+it("while the check fails a stored asset that was never checked is withheld, one that passed is not", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await storeUnchecked();
+  service.mode = 503;
+  const notes = sharedNotes();
+  const onService = (options) =>
+    Object.assign(service.files(options), { checkNotes: notes });
+  const files = onService();
+  for (let use = 0; use < 3; use++)
+    await assert.rejects(mayHandOut(files), withheld("unchecked"));
+  assert.equal(service.asked, 1);
+  assert.equal(notes.kept.size, 0);
+  assert.equal(
+    seen("unchecked", {
+      stage: "reupload",
+      outcome: "withheld",
+      reason: "matcher_unavailable",
+    }),
+    3,
+  );
+  assert.equal(await mayHandOut(onService({ failClosed: false })), true);
+  assert.equal(notes.kept.size, 0);
+
+  mock.timers.tick(60_000);
+  service.mode = null;
+  assert.equal(await mayHandOut(files), true);
+  await files.settled();
+  assert.deepEqual(notesOf(notes), ["clear"]);
+  service.mode = 503;
+  assert.equal(await mayHandOut(onService()), true);
+});
+
+it("without credentials no stored asset is handed out, unless the fail mode is open or the check is switched off", async () => {
+  await copy(process_(), asset);
+  assert.equal(uploadMark(), "clear");
+  await assert.rejects(
+    mayHandOut(await withoutCredentials()),
+    withheld("unchecked"),
+  );
+  const open = await withoutCredentials({ FILE_SCAN_FAIL_MODE: "open" });
+  await storeUnchecked();
+  assert.equal(await mayHandOut(open), true);
+  assert.equal(await mayHandOut(process_(null)), true);
+});
+
+it("a stored asset that the store stops sending does not block the next use", async () => {
+  for (const file of [PICTURE, randomBytes(50_000)]) {
+    await storeUnchecked(file);
+    const scanner = scannerWith({ readTimeoutMs: 100 });
+    const files = process_({ scanner });
+    stalls = () => true;
+    // A picture is read whole for its check; of anything else, only the start.
+    if (file === PICTURE) await assert.rejects(mayHandOut(files), /Timed out/);
+    else assert.equal(await mayHandOut(files), true);
+    await files.settled();
+    stalls = () => false;
+    assert.equal(await mayHandOut(files), true);
+    objects.clear();
+  }
+});
+
+it("an asset that matches in two processes at one time is reported once", async () => {
+  await storeUnchecked();
+  learn();
+  const { quarantine } = quarantineBucket();
+  let reading = 0;
+  let bothRead;
+  const both = new Promise((resolve) => (bothRead = resolve));
+  const frameHasher = async (file) => {
+    if (++reading === 2) bothRead();
+    await both;
+    return {
+      frames: [{ hash: hashOf(file), quality: 100, frame: 0 }],
+      total: 1,
+    };
+  };
+  const notes = sharedNotes();
+  const pods = [1, 2].map(() => pod(notes, { quarantine, frameHasher }));
+  await Promise.allSettled(pods.map((files) => mayHandOut(files)));
+  await Promise.all(pods.map((files) => files.settled()));
+  const actor = "system:auto-report";
+  const items = await quarantine.list(actor);
+  assert.equal(items.length, 2);
+  const first = items.find((i) => !quarantine.autoReportBlocker(i, items));
+  const second = items.find((i) => i !== first);
+  assert.equal(
+    quarantine.autoReportBlocker(second, items),
+    `same file as ${first.id}`,
+  );
+  await quarantine.recordReport(
+    first.id,
+    { reference: "NCA-1", reportedAt: new Date(0).toISOString() },
+    "admin:1",
+  );
+  await quarantine.list(actor);
+  const after = await quarantine.list(actor);
+  const covered = after.find((i) => i.id === second.id);
+  assert.equal(covered.nca.covered_by, first.id);
+});
+
+it("a picture that never asks the service leaves the next question after a pause to another", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const seenBefore = image();
+  let quality = 100;
+  const frameHasher = async (file) => {
+    if (quality < 0) throw new Error("not a picture");
+    return { frames: [{ hash: hashOf(file), quality, frame: 0 }], total: 1 };
+  };
+  const files = service.files({ frameHasher });
+  served = seenBefore;
+  await copy(files, asset);
+  served = PICTURE;
+  service.mode = 503;
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  service.mode = null;
+  mock.timers.tick(10_000);
+  const { asked } = service;
+  quality = -1;
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  quality = 0;
+  await copy(files, asset);
+  quality = 100;
+  served = seenBefore;
+  await copy(files, asset);
+  assert.equal(service.asked, asked);
+  served = PICTURE;
+  await copy(files, asset);
+  assert.equal(service.asked, asked + 1);
+});
+
+it("all pictures of one file count as one question after a pause", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const files = service.files({
+    frameHasher: async () => ({
+      frames: [1, 2, 3].map((n) => ({
+        hash: Buffer.alloc(32, n),
+        quality: 100,
+        frame: n - 1,
+      })),
+      total: 3,
+    }),
+  });
+  service.mode = 503;
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  service.mode = null;
+  mock.timers.tick(10_000);
+  await copy(files, asset);
+  assert.equal(uploadMark(), "clear");
+});
+
+it("a failure of hours ago does not make the next pictures wait for one of them", async (t) => {
+  const service = await hashService(t);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const files = service.files({ concurrency: 10 });
+  service.mode = 503;
+  await assert.rejects(copy(files, asset), withheld("unchecked"));
+  service.mode = null;
+  mock.timers.tick(6 * HOUR);
+  const results = await Promise.allSettled(
+    Array.from({ length: 10 }, () => copy(files, asset)),
+  );
+  assert.deepEqual(
+    results.filter(({ status }) => status === "rejected"),
+    [],
+  );
 });
 
 it("without credentials only an explicit open fail mode hands images out", async () => {

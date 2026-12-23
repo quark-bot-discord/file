@@ -26,6 +26,10 @@ export interface FrameMatch {
 export interface Matcher {
     name: string;
     lookup(hash: Buffer): Promise<Match | null>;
+    /** Set while the service is not asked again, after it failed. */
+    readonly isPaused?: boolean;
+    /** Whether a caller that can do without an answer is to ask now. */
+    mayAsk?(): boolean;
 }
 export type Verdict = {
     status: "clear";
@@ -228,7 +232,9 @@ export declare class Scanner {
      * Check one whole file held in memory. Every frame of an animation is
      * checked, up to `maxFrames`. Never throws.
      */
-    check(file: Buffer, stage?: ScanStage): Promise<Verdict>;
+    check(file: Buffer, stage?: ScanStage, { isOptional }?: {
+        isOptional?: boolean;
+    }): Promise<Verdict>;
     private verdictOn;
     private notHashed;
     /** Count a verdict, and say in the log when there is none. */
@@ -240,8 +246,13 @@ export declare class Scanner {
      * and handed back as a new stream over the same bytes. Anything that is not
      * read into memory is handed back as the same stream, unread.
      * Rejects only if the stream itself fails or stalls.
+     *
+     * `isOptional`: while the matcher does not answer, the file is not checked
+     * and nobody waits for that.
      */
-    scanStream(source: NodeJS.ReadableStream, size: number, stage: ScanStage): Promise<{
+    scanStream(source: NodeJS.ReadableStream, size: number, stage: ScanStage, { isOptional }?: {
+        isOptional?: boolean;
+    }): Promise<{
         verdict: Verdict;
         stream: Readable;
         file?: Buffer;

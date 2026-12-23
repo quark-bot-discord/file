@@ -14,7 +14,7 @@ the matcher.
 | Outcome | At `downloadFile` | At `fetchFile` |
 |---|---|---|
 | Match | Nothing is stored except an empty marker object. Reported. Throws `FileWithheld`. | Not returned. Reported. Throws `FileWithheld`. The stored copy is marked as withheld at once, and replaced by the empty marker (under the names of both plans) when the quarantine has the file. |
-| Could not be checked (matcher or hasher down, busy, image too large or undecodable) | Stored, without a "clear" mark | Throws `FileWithheld("unchecked")` unless the file was marked clear when stored. `FILE_SCAN_FAIL_MODE=open` returns it instead. |
+| Could not be checked (matcher or hasher down, credentials refused, busy, image too large or undecodable) | Stored, without a "clear" mark. With a `key` (an asset, read without a check): nothing is stored, throws `FileWithheld("unchecked")`; `FILE_SCAN_FAIL_MODE=open` stores it. | Throws `FileWithheld("unchecked")` unless the file was marked clear when stored. `FILE_SCAN_FAIL_MODE=open` returns it instead. |
 | No credentials (`FILE_SCAN_FAIL_MODE` not `open`) | Stored, without a "clear" mark. With a `key` (an asset, read without a check): nothing is stored, throws `FileWithheld("unchecked")`. | Throws `FileWithheld("unchecked")` for every image, also one marked clear before. |
 | Clear | Stored, marked clear | Returned |
 | Not an image | Stored | Returned |
@@ -36,9 +36,52 @@ to the item when it comes, as the part `at-match`, and a report has it where it
 always was. The item is not reported automatically for 5 minutes meanwhile. A
 read that fails is tried again.
 
+The readers of an asset get its address and key and make no check. So the
+process that gives these out asks `mayHandOut` first. It is true for an asset
+that passed the check at its upload (the mark on it is `clear`, or why there was
+nothing to compare: `featureless`, `not_image`). One without a mark (stored
+before the check) is checked at that moment, once for all who ask in the process.
+A match is dealt with as in `fetchFile`; with no verdict it throws
+`FileWithheld("unchecked")` and the next use tries again.
+
+With `checkNotes` (`get` and `set`, in a store that all processes of the host
+share) the result is kept for the next use, under the object's name and ETag, so
+for these bytes only. The stored object is never written for it. The verdict
+decides, and a note only saves the next check: when the notes cannot be read or
+written, that is logged and counted, and the asset is checked at each use. The
+host lets a note expire after the time that the store keeps a file, and one that
+begins with `withheld` much later.
+
+That an asset matched is noted first, before it is reported, and wins over the
+mark of its upload: no process hands it out, however long the quarantine takes.
+One that is still there after 12 hours is looked at and reported once more, as
+the process that found it may have ended. Of one that the quarantine has, only
+the delete is repeated. Whoever checks a stored asset in
+another way writes the same notes (`noteChecked`, `noteWithheld`).
+
+An image of an asset that could not be checked is not stored, so the next
+request for it tries again. Nobody waits for a service that is down: after a
+request that failed, images of assets are refused at once, unloaded, for 10
+seconds, in the whole process. Then one of them asks. (One that needs no answer
+does not count: it cannot be decoded, or was asked about before.) When that fails
+too, the pause is twice as long, up to a minute. When it is answered, or a minute
+after a pause in which nobody asked, all are checked again. Attachments do not
+pause: they are stored unmarked, and each is asked about, as a match must not be
+missed because the request before it failed.
+
 `FileWithheld` has `reason` (`csam`, `harmful-abusive-material`, `unchecked`,
 or whatever else the matcher classified it as) and `stage` (`store` or
 `reupload`).
+
+### Decisions of the owner
+
+- 23 December 2026: an avatar, icon or banner that could not be checked, for
+  whatever reason, is neither stored nor handed out, as without credentials.
+  Only an explicit `FILE_SCAN_FAIL_MODE=open` changes that.
+- 23 December 2026: `csam` wins over another category when the pictures of one
+  file match in different ones.
+- 23 December 2026: all pictures of an animated PNG, a TIFF and an AVIF are
+  checked, and matches in them are reported.
 
 ### What it does not catch
 
@@ -47,9 +90,9 @@ or whatever else the matcher classified it as) and `stage` (`store` or
 - Frames of an animation past `FILE_SCAN_MAX_FRAMES` (default 32): past that,
   32 frames spread evenly from the first to the last are checked.
 - Material that is not already in the matcher's database.
-- Assets (stored with a `key`) are checked when stored if the process that
-  stores them is configured, but the asset readers call `fetchFileRaw`
-  directly and are not checked on the way out.
+- A new match of an asset (stored with a `key`) that passed the check before:
+  its readers call `fetchFileRaw` directly and make no check. asset-storage's
+  recheck job compares all of them again.
 
 ### Configuration
 
@@ -121,6 +164,7 @@ onScanCount((name, labels, value) => counters[name].add(value, labels));
 | `matches` | `stage`, `source`, `category`, `repeat` |
 | `evidence` | `result` (`kept`, `waiting`, `lost`, `no_quarantine`) |
 | `alerts` | `result` (`delivered`, `failed`, `no_webhook`) |
+| `notes` | `result` (`written`, `failed`): what the check of a stored asset found, for the next use |
 | `off` | `reason` (`no_credentials`) |
 
 Each reason is also logged, at most once a minute.
@@ -152,7 +196,10 @@ before). It may have been reported, or be on hold. The likely cause is one
 service with another `QUARANTINE_KEY`: with the right key it opens again, so
 the damaged record is never written over. A person settles the item:
 
-- `recordReport` keeps a reference beside the record, once. For a service with
+- `recordReport` keeps a reference beside the record, once. (With a record that
+  opens, a reference for an item that has a report goes into `supplementary`:
+  the first one, what was submitted with it and its place in the five-year store
+  are never replaced.) For a service with
   another key the reference is unknown, but the item counts as reported.
 - `deleteUnreported` deletes the item, with a reason, when it is the only one
   that cannot be opened and another record opens. In any other case the key is
@@ -173,6 +220,15 @@ again, because the NCA may have it. `noteUnknownResult(id, actor)` makes it a
 failure for a person to settle once it is 10 minutes old, and returns true that
 one time, so that the host can alert. False when that could not be written: the
 next round tries again.
+
+A person settles it for a supplementary report as for the first: `recordReport`
+with the reference the portal shows for it, or `submitSupplementary` again.
+`nca.sending_supplement` says why it was sent and whether the file that was owed
+went with it; for one made on the portal itself, say so with `isFileSent`. While
+the first reference is not known (`UNKNOWN_REFERENCE`), `submitSupplementary`
+refuses: the first `recordReport` gives that one. A reference that a person
+mistyped is corrected with `correctReference`, everywhere it is kept; the access
+log has the old one.
 
 A part of an item that is damaged does not stop a report: it is left out, named
 under `not_available`, and `get` lists it in `unreadable_parts`. When the file

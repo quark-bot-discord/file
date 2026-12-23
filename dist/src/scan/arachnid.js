@@ -10,6 +10,19 @@ function isPrivate({ protocol, hostname }) {
                 /^127(\.\d+){3}$/.test(hostname))));
 }
 /**
+ * After a request that failed, how long `mayAsk` says no: doubled with each
+ * further failure, up to the second figure.
+ */
+const PAUSE_MS = 10000;
+const LONGEST_PAUSE_MS = 60000;
+/** So long after a pause that nobody ended, the failure says nothing more. */
+const FORGET_MS = 60000;
+/**
+ * By address and credentials, for every matcher in this process: a host has a
+ * FileStorage, and so a matcher, for each of its buckets.
+ */
+const outages = new Map();
+/**
  * Looks PDQ hashes up in Project Arachnid Shield (Canadian Centre for Child
  * Protection). Only the hash is sent: `POST /v1/pdq` with
  * `{ "hashes": [<base64>, ...] }`. The file never leaves this process.
@@ -29,6 +42,51 @@ export class ArachnidShieldMatcher {
         this.timeoutMs = timeoutMs;
         this.batchWindowMs = batchWindowMs;
         this.batchSize = batchSize;
+    }
+    get service() {
+        return `${this.url} ${this.authorization}`;
+    }
+    get outage() {
+        const outage = outages.get(this.service);
+        if (!outage || Date.now() < outage.until + FORGET_MS)
+            return outage;
+        outages.delete(this.service);
+        return undefined;
+    }
+    /** The service failed a moment ago, and nobody has to find that out again. */
+    get isPaused() {
+        const { outage } = this;
+        return !!outage && Date.now() < outage.until;
+    }
+    /**
+     * For a caller that does without an answer rather than wait for it: no
+     * during a pause, and after it yes to one caller, whose request shows
+     * whether the service is back. `lookup` itself always asks.
+     */
+    mayAsk() {
+        if (this.isPaused)
+            return false;
+        const { outage } = this;
+        if (outage) {
+            outage.isProbed = true;
+            // Should that caller never ask, the next one does.
+            outage.until = Date.now() + Math.max(this.timeoutMs, PAUSE_MS);
+        }
+        return true;
+    }
+    noteFailure() {
+        const { outage } = this;
+        // One of several that were on their way when the first of them failed.
+        if (outage && !outage.isProbed && this.isPaused)
+            return;
+        const waitMs = outage
+            ? Math.min(outage.waitMs * 2, LONGEST_PAUSE_MS)
+            : PAUSE_MS;
+        outages.set(this.service, {
+            waitMs,
+            until: Date.now() + waitMs,
+            isProbed: false,
+        });
     }
     lookup(hash) {
         if (this.refused)
@@ -54,6 +112,7 @@ export class ArachnidShieldMatcher {
         if (batch.size === 0)
             return;
         this.send([...batch.keys()]).then((scanned) => {
+            outages.delete(this.service);
             for (const [hash, waiting] of batch) {
                 const entry = scanned[hash];
                 // A hash the service did not answer for has not been checked.
@@ -76,6 +135,7 @@ export class ArachnidShieldMatcher {
                 waiting.forEach((w) => w.resolve(match));
             }
         }, (error) => {
+            this.noteFailure();
             for (const waiting of batch.values())
                 waiting.forEach((w) => w.reject(error));
         });

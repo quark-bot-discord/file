@@ -25,6 +25,17 @@ export declare class ArachnidShieldMatcher implements Matcher {
         batchWindowMs?: number;
         batchSize?: number;
     });
+    private get service();
+    private get outage();
+    /** The service failed a moment ago, and nobody has to find that out again. */
+    get isPaused(): boolean;
+    /**
+     * For a caller that does without an answer rather than wait for it: no
+     * during a pause, and after it yes to one caller, whose request shows
+     * whether the service is back. `lookup` itself always asks.
+     */
+    mayAsk(): boolean;
+    private noteFailure;
     lookup(hash: Buffer): Promise<Match | null>;
     private flush;
     private send;

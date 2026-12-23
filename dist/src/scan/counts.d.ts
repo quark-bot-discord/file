@@ -10,9 +10,11 @@
  *   matches    stage, source, category, repeat
  *   evidence   result                  kept | waiting | lost | no_quarantine
  *   alerts     result                  delivered | failed | no_webhook
+ *   notes      result                  written | failed: what the check of a
+ *                                      stored asset found, for the next use
  *   off        reason                  the process started with no check
  */
-export type ScanCountName = "checks" | "unchecked" | "partly" | "matches" | "evidence" | "alerts" | "off";
+export type ScanCountName = "checks" | "unchecked" | "partly" | "matches" | "evidence" | "alerts" | "notes" | "off";
 export type ScanCountListener = (name: ScanCountName, labels: Record<string, string>, value: number) => void;
 export declare function count(name: ScanCountName, labels: Record<string, string>): void;
 /** Every count so far. */

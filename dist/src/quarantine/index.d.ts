@@ -123,6 +123,8 @@ export interface QuarantineRecord {
         referral_id?: string;
         /** The other matches of the uploader that went with it. */
         included?: string[];
+        /** Set when a person recorded its reference by hand. */
+        recorded_by?: string;
     }>;
     /** How it came to Quark when not from the image check. */
     intake?: Intake;
@@ -157,6 +159,14 @@ export interface QuarantineRecord {
         sending_since?: string;
         /** The other matches in the report that is being sent, or may have been. */
         sending_included?: string[];
+        /**
+         * Set when that report is a supplementary one: why it is sent, and
+         * whether the file that the first report lacked goes with it.
+         */
+        sending_supplement?: {
+            reason: string;
+            has_file: boolean;
+        };
         /**
          * The last failure. `permanent`: not tried again automatically, because
          * the NCA refused it or because it may have been received (`uncertain`).
@@ -222,7 +232,7 @@ export interface AccessEntry {
     time: string;
     /** `admin:<discord id>`, or `system:<what>` for the apps themselves. */
     actor: string;
-    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
+    action: "write" | "list" | "read" | "export_fields" | "export_content" | "record_report" | "correct_reference" | "set_priority" | "set_hold" | "add_relevant_data" | "expire" | "expire_reference" | "intake" | "submit_nca" | "submit_nca_failed" | "submit_nca_supplementary" | "mark_media_missing" | "include_in_report" | "set_auto_report" | "delete_unreported" | "set_nca_api_key" | "check_nca" | "mark_covered" | "write_register" | "expire_register";
     id?: string;
     detail?: string;
 }
@@ -705,7 +715,8 @@ export declare class Quarantine {
      * A supplementary report (SI 2026/268 reg. 6(5)): the same report again
      * with the file, naming the earlier reference, for a report sent without
      * the file or whose media the NCA did not receive. Keeps the item a year
-     * from this report, and the new reference with the old.
+     * from this report, and the new reference with the old. Not while the
+     * earlier reference is unknown: a person records it first.
      */
     submitSupplementary(id: string, actor: string, config: NcaConfig, app?: AppReportData, { chatDocument: chatOnly }?: {
         chatDocument?: boolean;
@@ -714,15 +725,41 @@ export declare class Quarantine {
         result: NcaResult;
     }>;
     /**
+     * Adds a supplementary report to an item: its reference is kept five years
+     * with that of the first report, which stays as it is. The record comes
+     * first, as it is what keeps the report from being sent again. One that a
+     * person recorded while it was being sent is the same report, and gets what
+     * the sender knows of it.
+     */
+    private keepSupplementary;
+    /**
+     * The reference of a further report, for an item that has one: a person
+     * found it on the portal, or made it there. It never takes the place of the
+     * first.
+     */
+    private recordFurther;
+    /**
      * Keeps a report for an item whose record cannot be opened: beside the
      * record, which is not touched. Once: a second one would hide the first.
      */
     private recordBeside;
+    private putSubmitted;
+    /**
+     * Corrects a reference that a person mistyped, everywhere it is kept. The
+     * old one stays in the access log, which is written first. One that the
+     * NCA's own answer gave is not mistyped, and an unknown one is recorded with
+     * `recordReport`.
+     */
+    correctReference(id: string, { from, to }: {
+        from: string;
+        to: string;
+    }, actor: string): Promise<QuarantineRecord>;
     /**
      * Record the NCA's reference for a submitted report. The item is then kept
-     * at least a year from the report date, and the reference five years.
+     * at least a year from the report date, and the reference five years. For an
+     * item that has a report, this is a supplementary one: the first stays.
      */
-    recordReport(id: string, { reference, reportedAt, submitted, viaApi, fileNotSent, }: {
+    recordReport(id: string, { reference, reportedAt, submitted, viaApi, fileNotSent, isFileSent, }: {
         reference: string;
         reportedAt: string;
         /** The report as submitted; the fields as they stand when not given. */
@@ -733,6 +770,11 @@ export declare class Quarantine {
         };
         /** Why it was sent without the file, if so. */
         fileNotSent?: string;
+        /**
+         * For a supplementary report: whether the file went with it that the
+         * first one lacked. When not given, what its sending says, or no.
+         */
+        isFileSent?: boolean;
     }, actor: string): Promise<QuarantineRecord>;
     /** Report references still kept, including those whose item has gone. */
     references(actor: string): Promise<QuarantineReference[]>;
