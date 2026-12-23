@@ -1468,6 +1468,24 @@ test("NCA: a supplementary report whose end is not known is settled by its refer
   assert.equal(r.sends(), 2);
 });
 
+test("NCA: a failed supplementary report is closed once nothing is left to send", async () => {
+  const r = await reportedOnce();
+  await r.quarantine.submitSupplementary(r.id, "admin:1", r.config);
+  const other = await r.quarantine.put({
+    detection: detection({ category: "harmful-abusive-material", attachment_id: "9" }),
+    content: Buffer.from("another"),
+    subject: {},
+  });
+  const refused = { ...r.config, fetchImpl: async () => new Response("bad", { status: 400 }) };
+  await errorsOf(() => assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", refused), /400/));
+  assert.equal((await r.item()).nca.error.permanent, true);
+  await r.quarantine.deleteUnreported(other, "not to be reported", "admin:1");
+
+  await assert.rejects(r.quarantine.submitSupplementary(r.id, "admin:1", r.config), /Nothing to supplement/);
+  assert.equal((await r.item()).nca.error, undefined);
+  assert.ok(accessActions(r.client).includes("clear_nca_failure"));
+});
+
 test("NCA: a further report made on the portal is recorded beside the first, with whether the file went with it", async () => {
   for (const isFileSent of [undefined, true]) {
     const r = await reportedOnce();

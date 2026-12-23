@@ -310,6 +310,7 @@ export interface AccessEntry {
     | "export_content"
     | "record_report"
     | "correct_reference"
+    | "clear_nca_failure"
     | "set_priority"
     | "set_hold"
     | "add_relevant_data"
@@ -2027,7 +2028,14 @@ export class Quarantine {
           : chatOnly
             ? `the chat record Quark holds for ${report.reference}, as a readable document, at the NCA's request`
             : null;
-    if (!why) throw new Error("Nothing to supplement: the report was sent with its file, the NCA has not said it is missing, and there are no further matches from the uploader");
+    if (!why) {
+      // What failed has nothing left to send, e.g. its further match was deleted.
+      if (record.nca?.error || record.nca?.sending_since) {
+        await this.editNca(id, (nca) => ({ ...nca, ...NOTHING_OPEN }));
+        await this.logDone({ actor, action: "clear_nca_failure", id, detail: "nothing is left to supplement" });
+      }
+      throw new Error("Nothing to supplement: the report was sent with its file, the NCA has not said it is missing, and there are no further matches from the uploader");
+    }
     const earlier = [report.reference, ...(record.supplementary ?? []).map((s) => s.reference)];
     let result: NcaResult;
     let built: Awaited<ReturnType<Quarantine["build"]>>;
